@@ -1,1 +1,33 @@
+// The launcher's own version: raise it only when the launcher itself changes, so that
+// TJE3.exe stays byte for byte the same from one release to the next.
+1 ICON "launcher.ico"
 1 24 "launcher.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
+FILEFLAGSMASK 0x3f
+FILEFLAGS 0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "orkosoftware"
+            VALUE "FileDescription", "TJE3 Recomp setup and launcher"
+            VALUE "FileVersion", "1.2.0.0"
+            VALUE "InternalName", "TJE3"
+            VALUE "LegalCopyright", "Open source. https://github.com/orkosoftware/tje3-recomp"
+            VALUE "OriginalFilename", "TJE3.exe"
+            VALUE "ProductName", "TJE3 Recomp"
+            VALUE "ProductVersion", "1.2.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

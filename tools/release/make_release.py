@@ -25,7 +25,7 @@ GAME_DATA = os.path.join(REPO, "original", "xiso_extracted")
 TOOLS = ["tools/recomp/build_game.py", "tools/recomp/lift.py", "tools/recomp/gen_hle_stubs.py",
          "tools/emu/xbe_image.py", "tools/xdvdfs_extract.py", "tools/xbox_texture.py",
          "tools/android/android_build.py", "tools/android/build_apk.py", "tools/android/AndroidManifest.xml"]
-RELEASE_TOOLS = ["setup.py", "launcher.cpp", "launcher_home.inc", "launcher.rc", "launcher.manifest", "make_release.py", "README_PUBLIC.md"]
+RELEASE_TOOLS = ["setup.py", "launcher.cpp", "launcher_home.inc", "launcher.rc", "launcher.manifest", "launcher.ico", "make_release.py", "README_PUBLIC.md"]
 NEVER_ANYWHERE = ["*.xbe", "*.iso", "*.xbx", "*.dmp", "lifted_*", "hle_libs_generated*"]
 NEVER_OURS = ["*.o", "*.obj", "*.pdb"]      # the compiler's own start-up objects are fine
 PYTHON_DLLS = ["_ctypes.pyd", "libffi-8.dll", "_queue.pyd", "select.pyd",
@@ -86,7 +86,9 @@ def build_launcher(dst):
     here = os.path.join(REPO, "tools", "release")
     tmp = os.path.join(os.path.dirname(dst), "launcher_res.o")
     subprocess.run(["llvm-windres", "launcher.rc", "-o", tmp], cwd=here, check=True)
-    subprocess.run(["clang++", "-O2", "-s", "-municode", "-mwindows", "-static", "-std=gnu++17",
+    # Not stripped, and with no build date inside: the same source gives the same file every time, so
+    # the launcher only changes between releases when its own source does.
+    subprocess.run(["clang++", "-O2", "-municode", "-mwindows", "-static", "-std=gnu++17", "-Wl,--no-insert-timestamp",
                     f"-ffile-prefix-map={REPO}=.", "launcher.cpp", tmp, "-lcomctl32", "-lcomdlg32", "-lshell32",
                     "-lole32", "-luuid", "-ldwmapi", "-luxtheme", "-lgdi32", "-o", dst], cwd=here, check=True)
     os.remove(tmp)
@@ -361,7 +363,7 @@ def main():
     a.add_argument("--vulkan", required=True)
     a.add_argument("--android-sdk", required=True)
     a.add_argument("--shaderc", required=True, help="folder of shaderc .a files built for arm64-v8a")
-    a.add_argument("--version", default="v1.1.2")
+    a.add_argument("--version", default="v1.1.3")
     a.add_argument("--no-zip", action="store_true")
     a.add_argument("--android-lifted", help="folder of the game's translated C++ (build/recomp_all): also builds the Android app")
     a.add_argument("--android-key", default=os.path.join(REPO, "userdata", "release_signing_key.json"))
