@@ -246,6 +246,12 @@ public:
         }
         free_[lo] = len;
     }
+    void stats(uint32_t* used, uint32_t* free_bytes, uint32_t* largest, uint32_t* pieces) const {
+        *used = *free_bytes = *largest = 0;
+        for (const auto& u : used_) *used += u.second;
+        for (const auto& f : free_) { *free_bytes += f.second; if (f.second > *largest) *largest = f.second; }
+        *pieces = (uint32_t)free_.size();
+    }
 private:
     std::map<uint32_t, uint32_t> free_, used_;
 };
@@ -262,8 +268,17 @@ uint32_t guest_alloc(uint32_t size, uint32_t align) {
 uint32_t guest_alloc_contiguous(uint32_t size, uint32_t align) {
     std::lock_guard<std::mutex> g(g_alloc_mutex);
     uint32_t a = g_contig.alloc(size, align < 16 ? 16 : align);
-    if (!a) hle_log("[mem] contiguous memory exhausted (%u bytes)", size);
+    if (!a) {
+        uint32_t used, free_bytes, largest, pieces;
+        g_contig.stats(&used, &free_bytes, &largest, &pieces);
+        hle_log("[mem] contiguous memory exhausted (%u bytes wanted; %u in use, %u free in %u pieces, the largest %u)", size, used,
+                free_bytes, pieces, largest);
+    }
     return a;
+}
+void guest_contiguous_stats(uint32_t* used, uint32_t* free_bytes, uint32_t* largest, uint32_t* pieces) {
+    std::lock_guard<std::mutex> g(g_alloc_mutex);
+    g_contig.stats(used, free_bytes, largest, pieces);
 }
 uint32_t guest_alloc_size(uint32_t a) {
     std::lock_guard<std::mutex> g(g_alloc_mutex);

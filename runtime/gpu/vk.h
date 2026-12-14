@@ -38,7 +38,7 @@ namespace tje::vk {
     X(vkDestroySampler) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdClearAttachments) X(vkCmdPipelineBarrier) \
-    X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCmdPushConstants) X(vkCmdClearColorImage) \
+    X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCmdPushConstants) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
     X(vkCmdSetStencilReference) X(vkCmdSetBlendConstants) X(vkCmdBindVertexBuffers) X(vkCmdCopyImageToBuffer)
 
 #define TJE_VK_DECLARE(f) extern PFN_##f f;

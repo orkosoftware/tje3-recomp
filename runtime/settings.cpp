@@ -1,5 +1,5 @@
-// Player options (see settings.h). Unknown keys are kept; missing keys get
-// their defaults and are written back, so the file always lists every option.
+// Player options (see settings.h), changed from the game's own Settings menu.
+// Unknown keys are kept; missing keys get their defaults and are written back.
 #include "settings.h"
 
 #include <chrono>
@@ -22,7 +22,7 @@ struct Option { const char* key; const char* value; const char* comment; };
 #define TJE_DEFAULT_RESOLUTION "1"
 #define TJE_DEFAULT_VSYNC "1"
 #else
-#define TJE_DEFAULT_RESOLUTION "0"
+#define TJE_DEFAULT_RESOLUTION "1"
 #define TJE_DEFAULT_VSYNC "0"
 #endif
 
@@ -36,7 +36,18 @@ const Option kOptions[] = {
     {"invert_look_y", "1", "1: in look mode (left trigger held) up looks up (the original is flight-style)"},
     {"master_volume", "100", "sound volume, 0-100"},
     {"shadow_enhance", "0", "enhancement: where a character's shadow overlaps a scenery shadow, darken it by this percent (0 = original look), e.g. 35"},
+    {"cheat_infinite_health", "0", "cheat: 1 = health is refilled whenever it drops (0 = original game)"},
+    {"cheat_infinite_lives", "0", "cheat: 1 = losing a life does not use one up (0 = original game)"},
+    {"cheat_infinite_money", "0", "cheat: 1 = you always have as many bucks as the game allows; your real count is left alone (0 = original game)"},
+    {"cheat_infinite_presents", "0", "cheat: 1 = a present is not used up when you open it; selling, dropping or trading one still removes it (0 = original game)"},
+    {"cheat_infinite_notes", "0", "cheat: 1 = you always have 999 Funkify Notes; your real count is left alone (0 = original game)"},
+    {"bucks_limit", "99", "the most bucks a player can carry: 99 = original game, 999 = more"},
+    {"loading_screens_full", "1", "1 = a loading screen stays until its movie ends or Start is pressed, 0 = it goes as soon as loading is done (original game)"},
     {"boogeymen_stay_converted", "0", "1: a boogeyman you convert stays gone instead of coming back to attack (0 = original game)"},
+    {"ghost_cows_stay_converted", "0", "1: a ghost cow you convert stays gone instead of coming back to attack (0 = original game)"},
+    {"cheat_identify_presents", "0", "cheat: 1 = every present shows what it is without being identified (0 = original game)"},
+    {"cheat_no_randomizing", "0", "cheat: 1 = Randomizer presents and Earthlings that randomize your presents do nothing (0 = original game)"},
+    {"cheat_no_risky_presents", "0", "cheat: 1 = no present is risky, and a risky one you hold becomes an ordinary one for good"},
 };
 
 std::map<std::string, std::string> g_values;
@@ -66,7 +77,7 @@ void read_file_locked() {
     g_mtime = std::filesystem::last_write_time(g_path, ec);
 }
 
-// Edits made while the game runs take effect within a second.
+// A change to the file made outside the game takes effect within a second.
 void reload_if_changed_locked() {
     auto now = std::chrono::steady_clock::now();
     if (g_path.empty() || now < g_next_check) return;
@@ -108,7 +119,7 @@ void settings_load(const std::string& user_dir) {
     std::lock_guard<std::mutex> lk(g_m);
     std::error_code ec;
     std::filesystem::create_directories(user_dir, ec);
-    std::string path = user_dir + "/tje3.ini";
+    std::string path = user_dir + "/settings.ini";
     g_path = path;
     read_file_locked();
     bool missing = false;

@@ -506,6 +506,7 @@ struct Page {
     std::vector<std::string> lines;             // body text
     std::vector<std::string> choices;           // a list to pick from, under the text
     int chosen = 0;
+    int visible = 0, top = 0;                   // a long list shows this many rows from top on; 0 shows them all
     std::string hint;                           // what the buttons do
     float progress = -1;                        // 0..1 shows a bar
 };
@@ -524,12 +525,16 @@ void draw(Screen& s, const Page& p, float* list_top = nullptr, float* row_h = nu
     y += 0.3f * u;
     if (list_top) *list_top = y - 0.85f * u;
     if (row_h) *row_h = 1.2f * u;
-    for (size_t i = 0; i < p.choices.size(); i++) {
+    const size_t first = p.visible ? (size_t)p.top : 0;
+    const size_t last = p.visible ? std::min(p.choices.size(), first + (size_t)p.visible) : p.choices.size();
+    for (size_t i = first; i < last; i++) {
         const bool on = (int)i == p.chosen;
         if (on && p.choices.size() > 1) s.rect(cx - 0.42f * s.width(), y - 0.85f * u, cx + 0.42f * s.width(), y + 0.35f * u, kBar);
         s.text(p.choices[i], cx, y, 0.72f * u, on ? kAccent : kDim);
         y += 1.2f * u;
     }
+    if (p.visible && (int)p.choices.size() > p.visible)
+        s.text(std::to_string(p.chosen + 1) + " of " + std::to_string(p.choices.size()), cx, y, 0.6f * u, kDim);
     if (p.progress >= 0) {
         const float l = cx - 0.35f * s.width(), r = cx + 0.35f * s.width(), t = 11.0f * u, b = 11.6f * u;
         s.rect(l, t, r, b, kBar);
@@ -568,9 +573,17 @@ Press wait_inner(Screen& s, Page& p, const std::function<bool()>& keep_waiting) 
         const int count = (int)p.choices.size();
         if (count > 1 && (pressed & KEY_UP)) { p.chosen = (p.chosen + count - 1) % count; dirty = true; }
         if (count > 1 && (pressed & KEY_DOWN)) { p.chosen = (p.chosen + 1) % count; dirty = true; }
+        if (p.visible && count > 1 && (pressed & KEY_LEFT)) { p.chosen = std::max(0, p.chosen - p.visible); dirty = true; }
+        if (p.visible && count > 1 && (pressed & KEY_RIGHT)) { p.chosen = std::min(count - 1, p.chosen + p.visible); dirty = true; }
+        if (p.visible) {                        // keep the chosen row in view
+            if (p.chosen < p.top) p.top = p.chosen;
+            if (p.chosen >= p.top + p.visible) p.top = p.chosen - p.visible + 1;
+        }
         if (android_take_tap(&tx, &ty)) {
+            const int shown = p.visible ? std::min(count - p.top, p.visible) : count;
             const int row = ty >= list_top ? (int)((ty - list_top) / row_h) : -1;
-            if (count > 1 && row >= 0 && row < count) p.chosen = row;      // a tap on a row picks it
+            if (p.visible && (row < 0 || row >= shown)) continue;           // beside a long list: nothing
+            if (count > 1 && row >= 0 && row < shown) p.chosen = (p.visible ? p.top : 0) + row;      // a tap on a row picks it
             return Press::Confirm;
         }
     }
@@ -646,6 +659,84 @@ std::string gigabytes(uint64_t bytes) {
     return out;
 }
 
+// The player walks to a folder on the device. False if they cancel.
+bool browse(Screen& s, const std::string& title, std::string& out) {
+    std::vector<std::string> roots;
+    if (DIR* d = opendir("/storage/emulated/0")) {
+        closedir(d);
+        roots.push_back("/storage/emulated/0");
+    }
+    if (DIR* d = opendir("/storage")) {                         // memory cards
+        while (dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n[0] != '.' && n != "emulated" && n != "self") roots.push_back("/storage/" + n);
+        }
+        closedir(d);
+    }
+    std::string dir = roots.size() == 1 ? roots[0] : "";        // empty: the list of storages
+    for (;;) {
+        Page p;
+        p.title = title;
+        p.visible = 7;
+        std::vector<std::string> targets;
+        if (dir.empty()) {
+            p.lines = {"Where is it?"};
+            for (const std::string& r : roots) {
+                p.choices.push_back(shown_path(r));
+                targets.push_back(r);
+            }
+            p.choices.push_back("Cancel");
+        } else {
+            std::vector<std::string> subdirs;
+            int isos = 0;
+            if (DIR* d = opendir(dir.c_str())) {
+                while (dirent* e = readdir(d)) {
+                    const char* n = e->d_name;
+                    if (n[0] == '.') continue;
+                    bool is_dir = e->d_type == DT_DIR;
+                    if (e->d_type == DT_UNKNOWN || e->d_type == DT_LNK) {
+                        struct stat st;
+                        is_dir = stat((dir + "/" + n).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+                    }
+                    const size_t len = std::strlen(n);
+                    if (is_dir) subdirs.push_back(n);
+                    else if (len > 4 && same_name(n + len - 4, ".iso")) isos++;
+                }
+                closedir(d);
+            }
+            std::sort(subdirs.begin(), subdirs.end(),
+                      [](const std::string& a, const std::string& b) { return strcasecmp(a.c_str(), b.c_str()) < 0; });
+            char here[80];
+            std::snprintf(here, sizeof here, "%zu folder%s and %d .iso file%s here", subdirs.size(), subdirs.size() == 1 ? "" : "s", isos,
+                          isos == 1 ? "" : "s");
+            p.lines = {shown_path(dir), here};
+            p.choices = {"Use this folder", "Up one level"};
+            for (const std::string& n : subdirs) {
+                p.choices.push_back(n.size() > 56 ? n.substr(0, 53) + "..." : n);
+                targets.push_back(dir + "/" + n);
+            }
+        }
+        p.hint = "Up and Down to move, Left and Right to jump, a button to choose, or tap one";
+        wait(s, p);
+        if (dir.empty()) {
+            if ((size_t)p.chosen >= targets.size()) return false;
+            dir = targets[(size_t)p.chosen];
+        } else if (p.chosen == 0) {
+            out = dir;
+            return true;
+        } else if (p.chosen == 1) {
+            if (std::find(roots.begin(), roots.end(), dir) != roots.end()) {
+                if (roots.size() == 1) return false;            // nowhere higher to go
+                dir.clear();
+            } else {
+                dir = dir.substr(0, dir.rfind('/'));
+            }
+        } else {
+            dir = targets[(size_t)p.chosen - 2];
+        }
+    }
+}
+
 }  // namespace
 
 bool android_import_game(const std::string& files) {
@@ -676,9 +767,19 @@ bool android_import_game(const std::string& files) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             wait(screen, waiting, [&] { return !has_access(env, activity); });
         }
+        std::string where;                      // the folder the player chose; empty searches the whole device
+        if (has_access(env, activity)) {
+            Page how;
+            how.title = "Set up the game";
+            how.lines = {"Where is your copy of the game? It can be an .iso file", "or an extracted folder."};
+            how.choices = {"Choose its folder", "Search the whole device (slow)"};
+            how.hint = "Up and Down to choose, a button to continue, or tap one";
+            wait(screen, how);
+            if (how.chosen == 0 && !browse(screen, "Choose the folder with your game", where)) continue;
+        }
         Page searching;
         searching.title = "Set up the game";
-        searching.lines = {"Searching this device for your copy of the game..."};
+        searching.lines = {where.empty() ? "Searching this device for your copy of the game..." : "Looking in " + shown_path(where) + "..."};
         draw(screen, searching);
         auto ticked = std::chrono::steady_clock::now();
         g_scan_tick = [&](int folders) {
@@ -690,12 +791,18 @@ bool android_import_game(const std::string& files) {
             searching.lines.push_back(std::to_string(folders) + " folders checked");
             draw(screen, searching);
         };
-        Found found = scan_device(files);
+        Found found;
+        if (where.empty()) found = scan_device(files);
+        else scan(where, 0, {}, found);
         g_scan_tick = nullptr;
         if (found.games.empty()) {
             Page none;
             none.title = "No copy of the game found";
             if (found.wrong) none.lines = {"A disc image or game folder was found, but it isn't the USA Xbox", "release of ToeJam & Earl III, the only one that works.", ""};
+            if (!where.empty())
+                none.lines.insert(none.lines.end(), {"Nothing usable is in " + shown_path(where) + ".",
+                                                     "Choose the folder that holds your .iso file or extracted game folder."});
+            else
             none.lines.insert(none.lines.end(), {"Copy your .iso file or extracted game folder to this device's",
                                                  "storage or memory card, then search again."});
             if (!has_access(env, activity)) {
@@ -703,7 +810,7 @@ bool android_import_game(const std::string& files) {
                                                      "Android > data > com.orkosoftware.tje3 > files"});
                 asked = false;
             }
-            none.hint = "Press a button or tap to search again";
+            none.hint = where.empty() ? "Press a button or tap to search again" : "Press a button or tap to choose again";
             wait(screen, none);
             continue;
         }
@@ -715,13 +822,22 @@ bool android_import_game(const std::string& files) {
         wait(screen, pick);
         const Source& source = found.games[(size_t)pick.chosen];
 
+        const bool can_browse = has_access(env, activity);
+        bool start_over = false;
+        for (;;) {
         Page extra;
         extra.title = "Step 2 of 2: downloadable content";
         if (found.packs.empty()) {
+            if (can_browse) {
+                extra.lines = {"No downloadable content was found" + std::string(where.empty() ? " on this device." : " in that folder."), "",
+                               "If you have DLC folders on this device, choose where they are."};
+                extra.choices = {"Continue without it", "Choose the DLC folder", "Start over"};
+            } else {
             extra.lines = {"No downloadable content was found on this device.", "",
                            "To add it, copy your DLC folders to this device's storage",
                            "or memory card, then search again."};
-            extra.choices = {"Continue without it", "Search again"};
+            extra.choices = {"Continue without it", "Start over"};
+            }
         } else {
             char count[64];
             std::snprintf(count, sizeof count, "%zu pack%s found:", found.packs.size(), found.packs.size() == 1 ? "" : "s");
@@ -735,12 +851,26 @@ bool android_import_game(const std::string& files) {
             }
             extra.lines.push_back(names);
             extra.lines.push_back("in " + shown_path(found.packs.begin()->second.substr(0, found.packs.begin()->second.rfind('/'))));
-            extra.choices = {"Add them to the game", "Leave them out", "Search again"};
+            extra.choices = {"Add them to the game", "Leave them out", "Start over"};
+            if (can_browse && found.packs.size() < 5) extra.choices.insert(extra.choices.begin() + 1, "Choose the DLC folder");
         }
         extra.hint = "Up and Down to choose, a button to continue, or tap one";
         wait(screen, extra);
-        if (extra.choices[(size_t)extra.chosen] == "Search again") continue;
-        if (extra.choices[(size_t)extra.chosen] == "Leave them out") found.packs.clear();
+        const std::string choice = extra.choices[(size_t)extra.chosen];
+        if (choice == "Choose the DLC folder") {
+            std::string dlc;
+            if (browse(screen, "Choose the folder with your DLC", dlc)) {
+                Found more;
+                scan(dlc, 0, {}, more);
+                for (const auto& [offer, path] : more.packs) found.packs[offer] = path;
+            }
+            continue;
+        }
+        if (choice == "Start over") start_over = true;
+        if (choice == "Leave them out") found.packs.clear();
+        break;
+        }
+        if (start_over) continue;
         uint64_t pack_total = 0;
         for (const auto& [offer, path] : found.packs) pack_total += pack_bytes(path);
         const uint64_t need = source.size + pack_total;
@@ -794,6 +924,114 @@ bool android_import_game(const std::string& files) {
     screen.release();
     activity->vm->DetachCurrentThread();
     return true;
+}
+
+// From the game's "Add DLC Content" page. The game waits while these screens are up.
+void android_add_dlc(const std::string& dlc_root) {
+    ANativeActivity* activity = (ANativeActivity*)android_activity();
+    if (!activity) return;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (activity->vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+        if (activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        attached = true;
+    }
+    Screen screen(env);
+    auto leave = [&] {
+        screen.release();
+        if (attached) activity->vm->DetachCurrentThread();
+    };
+    if (!has_access(env, activity)) {
+        Page intro;
+        intro.title = "Add DLC content";
+        intro.lines = {"To find your DLC folders, allow access to files", "on the next screen, then come back here."};
+        intro.hint = "Press a button or tap to continue";
+        wait(screen, intro);
+        ask_access(env, activity);
+        Page waiting;
+        waiting.title = "Add DLC content";
+        waiting.lines = {"Waiting for access to files.", "", "Turn it on for ToeJam & Earl III, then come back here."};
+        waiting.hint = "Press a button or tap to go back to the game";
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        wait(screen, waiting, [&] { return !has_access(env, activity); });
+        if (!has_access(env, activity)) return leave();
+    }
+    std::string dir;
+    if (!browse(screen, "Choose the folder with your DLC", dir)) return leave();
+    Found found;
+    scan(dir, 0, {}, found);
+    std::vector<std::pair<std::string, std::string>> todo;      // from, to
+    uint64_t need = 0;
+    int already = 0;
+    for (const auto& [offer, path] : found.packs) {
+        char name[20];
+        std::snprintf(name, sizeof name, "%08X%08X", kTitleId, offer);
+        const std::string to = dlc_root + "/" + name;
+        if (file_size(to + "/ContentMeta.xbx")) {
+            already++;
+            continue;
+        }
+        todo.push_back({path, to});
+        need += pack_bytes(path);
+    }
+    hle_log("[import] add content from %s: %zu packs found, %d already installed", dir.c_str(), found.packs.size(), already);
+    Page result;
+    result.title = "Add DLC content";
+    result.hint = "Press a button or tap to go back to the game";
+    if (todo.empty()) {
+        result.lines = {already ? "The DLC in that folder is already installed." : "No DLC for this game is in " + shown_path(dir) + "."};
+        wait(screen, result);
+        return leave();
+    }
+    Page copying;
+    copying.title = "Adding DLC content";
+    copying.lines = {"From " + shown_path(dir), "", "Keep the app open."};
+    copying.progress = 0;
+    uint64_t done = 0;
+    auto drawn = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    auto copied = [&](uint64_t n) {
+        done += n;
+        auto now = std::chrono::steady_clock::now();
+        if (now - drawn < std::chrono::milliseconds(250)) return;
+        drawn = now;
+        copying.progress = need ? (float)((double)done / (double)need) : 1.0f;
+        draw(screen, copying);
+    };
+    draw(screen, copying);
+    size_t added = 0;
+    for (const auto& [from, to] : todo) {
+        if (!copy_pack(from, to, copied)) break;
+        added++;
+    }
+    if (!added) {
+        result.lines = {"The DLC couldn't be copied. Check that the device has free space, then try again."};
+        wait(screen, result);
+        return leave();
+    }
+    char count[64];
+    std::snprintf(count, sizeof count, "%zu DLC pack%s added.", added, added == 1 ? "" : "s");
+    result.lines = {count};
+    if (added < todo.size()) result.lines.push_back("The rest couldn't be copied. Check that the device has free space.");
+    result.lines.insert(result.lines.end(), {"", "The game has to restart to use the new content."});
+    result.choices = {"Restart it now", "Later"};
+    result.hint = "Up and Down to choose, a button to continue, or tap one";
+    wait(screen, result);
+    if (result.chosen != 0) return leave();
+    hle_log("[import] restarting for the new content");
+    env->PushLocalFrame(16);
+    jclass ac = env->GetObjectClass(activity->clazz);
+    jobject pm = env->CallObjectMethod(activity->clazz, env->GetMethodID(ac, "getPackageManager", "()Landroid/content/pm/PackageManager;"));
+    jobject pkg = env->CallObjectMethod(activity->clazz, env->GetMethodID(ac, "getPackageName", "()Ljava/lang/String;"));
+    jobject intent = pm ? env->CallObjectMethod(pm, env->GetMethodID(env->GetObjectClass(pm), "getLaunchIntentForPackage",
+                                                                     "(Ljava/lang/String;)Landroid/content/Intent;"), pkg) : nullptr;
+    if (intent && !env->ExceptionCheck()) {
+        env->CallObjectMethod(intent, env->GetMethodID(env->GetObjectClass(intent), "addFlags", "(I)Landroid/content/Intent;"),
+                              (jint)0x10008000);                // NEW_TASK | CLEAR_TASK
+        env->CallVoidMethod(activity->clazz, env->GetMethodID(ac, "startActivity", "(Landroid/content/Intent;)V"), intent);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    std::fflush(nullptr);
+    std::_Exit(0);
 }
 
 }  // namespace tje::gpu

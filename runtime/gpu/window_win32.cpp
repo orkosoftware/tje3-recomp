@@ -16,6 +16,7 @@
 namespace tje {
 extern FILE* g_log;
 void hle_log(const char* fmt, ...);
+void input_stop_rumble();          // input.cpp
 void report_threads(const char* why, bool backtraces);
 }
 
@@ -78,6 +79,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CLOSE:
         hle_log("[window] closed by the user");
+        input_stop_rumble();
         report_threads("close", true);
         std::fflush(g_log);
         TerminateProcess(GetCurrentProcess(), 0);
@@ -133,12 +135,13 @@ bool window_create(int width, int height, bool fullscreen, const char* title, Na
         wc.hInstance = inst;
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         wc.lpszClassName = L"tje3";
-        // The icon setup made from the player's own disc, beside the program.
+        // An icon file beside the program, if the player has one there (earlier versions made one from the disc).
         wchar_t icon[MAX_PATH + 16];
         DWORD len = GetModuleFileNameW(nullptr, icon, MAX_PATH);
         while (len && icon[len - 1] != L'\\' && icon[len - 1] != L'/') len--;
         lstrcpyW(icon + len, L"tje3.ico");
         wc.hIcon = (HICON)LoadImageW(nullptr, icon, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+        if (!wc.hIcon) wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));     // else the program's own
         HICON small_icon = (HICON)LoadImageW(nullptr, icon, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                              GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE);
         RegisterClassW(&wc);

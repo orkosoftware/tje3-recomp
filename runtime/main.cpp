@@ -1,6 +1,10 @@
 // tje3: boots the recompiled ToeJam & Earl III.
 //
+// Windows: with no game files beside the program, the first start asks for the
+// player's own disc image or folder and copies the files in (gpu/import_win32.cpp).
+//
 //   tje3 [--data <dir containing default.xbe>] [--user <save dir>] [--dlc <dir>] [--log <file>]
+//        [--import <disc image or folder>]   (first start: set up from there without asking)
 //        [--headless] [--scale <n>] [--vsync] [--window <w>x<h>]
 //
 // The log goes to <user dir>/tje3.log unless --log names another file.
@@ -20,6 +24,7 @@
 #include <vector>
 
 #include "gpu/gpu.h"
+#include "gpu/window.h"
 #include "settings.h"
 #include "kobj.h"
 
@@ -62,26 +67,38 @@ static std::vector<uint8_t> read_file(const std::string& path) {
 // Started by double-clicking, the working directory is the exe's own folder
 // (build/game); the default paths are relative to the project folder, so move
 // there: the first folder at or above the exe that holds the game files.
-static void enter_project_dir(const std::string& data) {
+static bool enter_project_dir(const std::string& data) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (fs::exists(data + "/default.xbe", ec)) return;
+    if (fs::exists(data + "/default.xbe", ec)) return true;
 #ifdef _WIN32
     wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return false;
     for (fs::path dir = fs::path(exe).parent_path(); !dir.empty(); dir = dir.parent_path()) {
-        if (fs::exists(dir / data / "default.xbe", ec)) { fs::current_path(dir, ec); return; }
+        if (fs::exists(dir / data / "default.xbe", ec)) { fs::current_path(dir, ec); return true; }
         if (dir == dir.parent_path()) break;
     }
 #endif
+    return false;
 }
 
-// The folder holding the exe, where the optional DLC folder lives.
+// The game's own folder: its files (data), saves (userdata), options and the optional
+// DLC folder. On Windows it is the folder holding the exe.
 static std::string exe_dir() {
     namespace fs = std::filesystem;
 #ifdef _WIN32
-    wchar_t exe[MAX_PATH];
-    if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) return fs::path(exe).parent_path().generic_string();
+    static const std::string dir = [] {
+        wchar_t exe[MAX_PATH];
+        if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return std::string(".");
+        const fs::path here = fs::path(exe).parent_path();
+        // Versions before 2.0 built the game into a "game" folder beside their launcher. Unpacked
+        // over one of those, this version carries on with that folder's files and saves.
+        std::error_code ec;
+        if (!fs::exists(here / "data" / "default.xbe", ec) && fs::exists(here / "game" / "data" / "default.xbe", ec))
+            return (here / "game").generic_string();
+        return here.generic_string();
+    }();
+    return dir;
 #endif
 #ifdef __ANDROID__
     return android_files_dir();                  // the app's own folder in shared storage
@@ -95,8 +112,8 @@ int tje_main(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
 #endif
-    std::string data = "original/xiso_extracted", user = "userdata", log_path, dlc;
-    bool headless = false, windowed = false, user_given = false;
+    std::string data = "original/xiso_extracted", user = "userdata", log_path, dlc, import_from;
+    bool headless = false, windowed = false, user_given = false, data_given = false, installed = true;
     // An installed copy keeps everything beside the exe: data/ (the player's disc
     // files) and userdata/. A development build uses the project folder instead.
     {
@@ -109,7 +126,11 @@ int main(int argc, char** argv) {
             data = exe_dir() + "/data";
             user = exe_dir() + "/userdata";
         } else {
-            enter_project_dir(data);
+#ifdef TJE_SHARED_BUILD
+            installed = false;                       // a download: the first start asks for the player's copy
+#else
+            installed = enter_project_dir(data);     // a development build finds the project's files
+#endif
         }
     }
     gpu::Options gopt;
@@ -118,13 +139,20 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--headless")) headless = true;
         else if (!std::strcmp(argv[i], "--vsync")) gopt.vsync = true;
         else if (!more) break;
-        else if (!std::strcmp(argv[i], "--data")) data = argv[++i];
+        else if (!std::strcmp(argv[i], "--data")) { data = argv[++i]; data_given = true; }
         else if (!std::strcmp(argv[i], "--user")) { user = argv[++i]; user_given = true; }
         else if (!std::strcmp(argv[i], "--log")) log_path = argv[++i];
         else if (!std::strcmp(argv[i], "--dlc")) dlc = argv[++i];
+        else if (!std::strcmp(argv[i], "--import")) import_from = argv[++i];
         else if (!std::strcmp(argv[i], "--scale")) { gopt.scale = std::atoi(argv[++i]); gopt.scale_forced = true; }
         else if (!std::strcmp(argv[i], "--window")) { windowed = true; std::sscanf(argv[++i], "%dx%d", &gopt.window_width, &gopt.window_height); }
     }
+#ifdef _WIN32
+    if (!installed && !data_given) {             // a fresh download: everything goes beside the exe
+        data = exe_dir() + "/data";
+        if (!user_given) user = exe_dir() + "/userdata";
+    }
+#endif
     // Without --log the log goes to <user dir>/tje3.log, so a crash leaves a record.
     if (log_path.empty()) {
         std::error_code ec;
@@ -149,6 +177,9 @@ int main(int argc, char** argv) {
     gpu::init(gopt);                             // first, so unpacking can show its progress
     if (!gpu::android_unpack_game_files()) return 1;
     if (!gpu::android_import_game(exe_dir())) return 1;     // a shared build: the player's own disc supplies the files
+#endif
+#ifdef _WIN32
+    if (!installed && !data_given && (!headless || !import_from.empty()) && !gpu::windows_import_game(import_from)) return 0;
 #endif
     std::vector<uint8_t> xbe = read_file(data + "/default.xbe");
     if (xbe.size() < 0x1000 || std::memcmp(xbe.data(), "XBEH", 4) != 0) {
@@ -193,15 +224,17 @@ int main(int argc, char** argv) {
     }
     kernel_set_paths(data, user);
     kernel_set_dlc(dlc.empty() ? exe_dir() + "/DLC" : dlc);
-    // Options live beside the exe, except with --user (a self-contained profile).
-    // An ini from before the move is copied over once, and left where it was.
-    std::string ini_dir = user_given ? user : exe_dir();
+    // Options are kept with the saved games; the Settings menu in the game changes them.
+    // Versions before 2.0 kept them in tje3.ini beside the exe: that file moves over once.
     if (!user_given) {
         std::error_code ec;
-        std::filesystem::copy_file(user + "/tje3.ini", ini_dir + "/tje3.ini",
-                                   std::filesystem::copy_options::skip_existing, ec);
+        const std::string old_ini = exe_dir() + "/tje3.ini", now = user + "/settings.ini";
+        if (!std::filesystem::exists(now, ec) && std::filesystem::exists(old_ini, ec)) {
+            std::filesystem::rename(old_ini, now, ec);
+            if (ec) std::filesystem::copy_file(old_ini, now, ec);
+        }
     }
-    settings_load(ini_dir);
+    settings_load(user);
     gopt.fullscreen = !windowed && setting_bool("fullscreen");
 
     for (unsigned i = 0; i < kLiftedCount; i++) register_fn(kLifted[i].addr, kLifted[i].fn);
@@ -209,6 +242,15 @@ int main(int argc, char** argv) {
     register_hle_libs();
     install_gameplay_options();
     int missing = kernel_install(thunks);
+    {   // The ending message calls its figure "% of the keys", but the game works it out from keys, levels
+        // finished and albums together, so it reads 100 with keys still unfound. Same figure, honest words.
+        static const char now[] = "You have beaten the AntiFunk!  You have completed %d% of the game.  Do you want to continue playing?";
+        char* at = (char*)g_mem + 0x1ca118;
+        uint32_t h = 0x811c9dc5;                       // fingerprint of the sentence it replaces
+        for (int i = 0; i < 103; i++) h = (h ^ (uint8_t)at[i]) * 0x01000193u;
+        if (h == 0x1bc238f9u && !at[103]) std::memcpy(at, now, sizeof now);
+        else hle_log("[boot] ending message not where expected; left as it is");
+    }
     hle_log("[boot] %u lifted functions, entry %08x, kernel thunks %08x (%d imports without HLE)",
             kLiftedCount, entry, thunks, missing);
 

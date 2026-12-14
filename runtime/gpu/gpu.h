@@ -91,6 +91,7 @@ struct Draw {
 
     float surface_w = 640, surface_h = 480, zmax = 16777215.0f;
     bool flat = false;        // drawn by the game's 2D camera (menus, HUD): keeps its shape in widescreen
+    float shift = 0;          // widescreen: a 2D piece that belongs nearer a side of the screen: how far it moves, in surface pixels
     int32_t clip[4] = {};     // the viewport {x1, y1, x2, y2} in surface pixels; nothing draws outside it. x2 = 0: none
 };
 

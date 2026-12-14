@@ -144,7 +144,11 @@ std::string vertex_glsl(const uint32_t* program, uint32_t len) {
             case ILU_MOV: ex = C; break;
             case ILU_RCP: ex = "vec4(1.0 / " + x + ")"; break;
             case ILU_RCC:
-                ex = "vec4(sign(" + x + ") * clamp(1.0 / abs(" + x + "), 5.42101e-20, 1.884467e19))";
+                // The reciprocal of zero is the largest value, as on the console (not zero): a vertex
+                // exactly level with the camera then lands far outside the picture and is clipped
+                // away, instead of at the middle of the screen in front of everything.
+                ex = "vec4((" + x + " < 0.0 ? -1.0 : 1.0) * (abs(" + x + ") < 5.30656e-20 ? 1.884467e19 : clamp(1.0 / abs(" + x +
+                     "), 5.42101e-20, 1.884467e19)))";
                 break;
             case ILU_RSQ: ex = "vec4(inversesqrt(abs(" + x + ")))"; break;
             case ILU_EXP: ex = "vec4(exp2(floor(" + x + ")), fract(" + x + "), exp2(" + x + "), 1.0)"; break;

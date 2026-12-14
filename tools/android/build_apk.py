@@ -3,8 +3,8 @@
 Usage: python build_apk.py <lifted dir> <out dir> --sdk <Android SDK> --shaderc <dir of built .a files>
                            --vulkan-include <dir> --xbe <default.xbe>
 
-Players get the same thing through setup. The APK holds the game's translated
-code, so it must never be shared.
+For your own device: built this way, the APK is not the one in the releases
+and is signed differently.
 """
 import argparse
 import glob

@@ -1,10 +1,18 @@
 // Additions to the game's own menus, built with the game's menu code so they
 // look and sound like the rest:
 //   - "Exit Game" at the bottom of the main menu (the Xbox had a power button);
-//   - "Display Settings" at the bottom of Options: a page of picture options
-//     that apply while the game runs. A changes the selected one, B goes back.
+//   - "Add DLC Content" in place of Options' "Download Content", which needed Xbox Live: a page
+//     that shows how many content packs are installed and, on Windows, lets the player add more
+//     from a folder;
+//   - "Settings" at the bottom of Options: every option there is, in five
+//     pages (Video, Camera Controls, Volume and Shadows, Gameplay, Cheats). A page shows five
+//     rows and scrolls when it has more. They apply while the game runs. A opens a page or changes the selected option (an option with
+//     a long name lists its choices on a page of its own), B goes back.
+//   - in the pause menu, one "Settings" entry in place of its three option entries:
+//     it lists the game's three option pages and then those (the cheats on one page).
 // The highlight also wraps around: up from the first entry goes to the last, and
 // down from the last to the first.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +30,10 @@
 namespace tje {
 
 extern FILE* g_log;
+void input_stop_rumble();          // input.cpp
+
+int kernel_dlc_installed();
+const std::string& kernel_dlc_root();
 
 namespace {
 
@@ -35,7 +47,8 @@ const uint32_t kItemLabel = 0x54, kItemTextX = 0xd4;    // item: its text, and w
 const uint32_t kFontGlobal = 0x23c658;
 const uint32_t kSelectReturn = 0x57aac;         // where the menu's "A pressed" code calls its sound
 const char kExitText[] = "Exit Game";
-const char kSettingsText[] = "Display Settings";
+const char kSettingsText[] = "Settings";
+const char kAddDlcText[] = "Add DLC Content";
 
 struct Choice { int value; const char* name; };
 struct Row {
@@ -43,44 +56,149 @@ struct Row {
     const char* title;
     const Choice* choices;
     int count;
+    bool list = false;      // a long name: the row shows the name alone, and A opens a page listing the choices
 };
 
 const Choice kDisplay[] = {{0, "Original 4:3"}, {1, "Widescreen"}, {2, "Stretch"}, {3, "Sharp Pixels"}};
 const Choice kResolution[] = {{0, "Match Screen"}, {1, "Original"}, {2, "2x"}, {3, "3x"}, {4, "4x"}};
 const Choice kOnOff[] = {{1, "On"}, {0, "Off"}};
 const Choice kCamera[] = {{1, "Modern"}, {0, "Original"}};
+const Choice kVolume[] = {{100, "100%"}, {75, "75%"}, {50, "50%"}, {25, "25%"}, {0, "Off"}};
+const Choice kShadow[] = {{0, "Original"}, {20, "Light"}, {35, "Medium"}, {50, "Strong"}};
+const Choice kBucks[] = {{99, "99"}, {999, "999"}};
+const Choice kBoogeymen[] = {{0, "Come Back"}, {1, "Stay Gone"}};
 
-const Row kRows[] = {
-    {"display_mode", "Display", kDisplay, 4},
-    {"resolution", "Resolution", kResolution, 5},
+const Row kVideoRows[] = {
+    {"display_mode", "Display Mode", kDisplay, 4, true},
+    {"resolution", "Render Resolution", kResolution, 5, true},
     {"smoothing", "Smoothing", kOnOff, 2},
-#ifdef __ANDROID__
-    {"invert_camera_x", "Camera Turn", kCamera, 2},
-#else
+#ifndef __ANDROID__
     {"vsync", "V-Sync", kOnOff, 2},
     {"fullscreen", "Fullscreen", kOnOff, 2},
 #endif
 };
-const int kRowCount = (int)(sizeof kRows / sizeof kRows[0]);
+const Row kCameraRows[] = {
+    {"invert_camera_x", "Camera Turn", kCamera, 2},
+    {"invert_look_y", "Look Up/Down", kCamera, 2},
+};
+const Row kLookRows[] = {
+    {"master_volume", "Volume", kVolume, 5, true},
+    {"shadow_enhance", "Shadow Overlap", kShadow, 4, true},
+};
+// A main menu page shows five rows at a time and scrolls when it has more.
+const Choice kLoading[] = {{1, "Full"}, {0, "Original"}};
+const Row kGameplayRows[] = {
+    {"bucks_limit", "Max Bucks", kBucks, 2},
+    {"boogeymen_stay_converted", "Boogeymen", kBoogeymen, 2},
+    {"ghost_cows_stay_converted", "Ghost Cows", kBoogeymen, 2},
+    {"loading_screens_full", "Loading Screens", kLoading, 2},
+};
+const Row kCheatRows[] = {
+    {"cheat_infinite_health", "Infinite Health", kOnOff, 2},
+    {"cheat_infinite_lives", "Infinite Lives", kOnOff, 2},
+    {"cheat_infinite_money", "Infinite Money", kOnOff, 2},
+    {"cheat_infinite_presents", "Infinite Presents", kOnOff, 2},
+    {"cheat_infinite_notes", "Infinite Notes", kOnOff, 2},
+    {"cheat_identify_presents", "Identify Presents", kOnOff, 2},
+    {"cheat_no_randomizing", "No Randomizing", kOnOff, 2},
+    {"cheat_no_risky_presents", "No Risky Presents", kOnOff, 2},
+};
+
+// The settings are a list of pages; each page is a list of options.
+struct Group { const char* title; const Row* rows; int count; };
+#define TJE_GROUP(title, rows) {title, rows, (int)(sizeof rows / sizeof rows[0])}
+const Group kGroups[] = {
+    TJE_GROUP("Video", kVideoRows),
+    TJE_GROUP("Camera Controls", kCameraRows),
+    TJE_GROUP("Volume and Shadows", kLookRows),
+    TJE_GROUP("Gameplay", kGameplayRows),
+    TJE_GROUP("Cheats", kCheatRows),
+};
+const int kGroupCount = (int)(sizeof kGroups / sizeof kGroups[0]);
+const int kMainGroupCount = 5;                  // the main menu lists them all
+const int kPauseGroups[] = {0, 1, 2, 3, 4};     // and so does the pause menu
+const int kPauseGroupCount = 5;
+const int kMaxRows = 12;             // the most options on a page
+const int kShownRows = 5;           // how many of them the main menu shows at once
+const int kDlcPage = 100;           // as a page number: the "Add DLC Content" page
+#if defined(_WIN32) || defined(__ANDROID__)
+const int kDlcRows = 1;             // "Choose DLC Folder"
+#else
+const int kDlcRows = 0;             // there is no folder chooser: the entry only shows the count
+#endif
+const int kDlcPacks = 5;
+
+// The Options entry that opens that page: it says how many packs are installed once any is.
+const char* dlc_entry_text() {
+    static char text[32];
+    const int n = kernel_dlc_installed();
+    if (n <= 0) std::snprintf(text, sizeof text, "%s", kAddDlcText);
+    else std::snprintf(text, sizeof text, "%d/%d DLC Installed", n, kDlcPacks);
+    return text;
+}
+bool is_dlc_entry(const char* label) {
+    const size_t n = std::strlen(label);
+    return !std::strcmp(label, kAddDlcText) || (n >= 13 && !std::strcmp(label + n - 13, "DLC Installed"));
+}
 
 enum class Page { None, Opening, Shown };
 Page g_page = Page::None;
-uint32_t g_menu = 0;                // the menu showing (or about to show) the settings page
-uint32_t g_items[8] = {};           // its items, by row
+uint32_t g_menu = 0;                // the menu showing (or about to show) a settings page
+uint32_t g_items[kShownRows] = {};  // its items, by place on the screen
+int g_scroll = 0;                   // the page's row shown in the first place
+int g_group = -1;                   // which page: -1 the list of pages, else an index into kGroups
+int g_pick = -1;                    // on that page, the option whose choices are listed; -1: the options themselves
+uint32_t g_start_row = 0;           // the row highlighted when the page appears
+
+// A page's name in the list of pages. Cheats says how many are on, as a reminder.
+int cheats_on() {
+    int on = 0;
+    for (const Row& r : kCheatRows) on += setting_bool(r.key) ? 1 : 0;
+    return on;
+}
+const char* group_title(int g) {
+    static char text[32];
+    if (kGroups[g].rows != kCheatRows) return kGroups[g].title;
+    const int on = cheats_on();
+    if (!on) return kGroups[g].title;
+    std::snprintf(text, sizeof text, "%s (%d On)", kGroups[g].title, on);
+    return text;
+}
+
+int page_rows() { return g_group == kDlcPage ? kDlcRows : g_group < 0 ? kMainGroupCount : g_pick >= 0 ? kGroups[g_group].rows[g_pick].count : kGroups[g_group].count; }
+
+int shown_rows() { return std::min(page_rows(), kShownRows); }
+// Scrolls the page so that a row is on the screen, with a row after it in view when there is one;
+// returns the row's place.
+uint32_t place_of(uint32_t row) {
+    const int rows = page_rows();
+    g_scroll = std::clamp((int)row - (kShownRows - 2), 0, std::max(rows - kShownRows, 0));
+    return row - (uint32_t)g_scroll;
+}
 
 int choice_index(const Row& r) {
     const int v = setting_int(r.key);
     for (int i = 0; i < r.count; i++)
         if (r.choices[i].value == v) return i;
-    return 0;
+    return -1;                      // a value from an edited options file that is not one of the choices
 }
 
-// A row's text in guest memory ("Display: Widescreen").
+// A row's text in guest memory: a page's name, or an option and its value ("Display: Widescreen").
 uint32_t row_label(int row) {
-    static const uint32_t buf = guest_alloc(8 * 128);
-    const Row& r = kRows[row];
+    static const uint32_t buf = guest_alloc(kMaxRows * 128);
     char* p = gptr(buf + row * 128);
-    std::snprintf(p, 127, "%s: %s", r.title, r.choices[choice_index(r)].name);
+    if (g_group == kDlcPage) {
+        std::snprintf(p, 127, "%s", kernel_dlc_installed() >= kDlcPacks ? "All DLC Installed" : "Choose DLC Folder");
+    }
+    else if (g_group < 0) std::snprintf(p, 127, "%s", group_title(row));
+    else if (g_pick >= 0) std::snprintf(p, 127, "%s", kGroups[g_group].rows[g_pick].choices[row].name);
+    else {
+        const Row& r = kGroups[g_group].rows[row];
+        const int i = choice_index(r);
+        if (r.list) std::snprintf(p, 127, "%s", r.title);
+        else if (i >= 0) std::snprintf(p, 127, "%s: %s", r.title, r.choices[i].name);
+        else std::snprintf(p, 127, "%s: Custom (%d)", r.title, setting_int(r.key));
+    }
     return buf + row * 128;
 }
 
@@ -127,6 +245,7 @@ void apply(const Row& r, int value) {
 
 void quit() {
     hle_log("[menu] exit game");
+    input_stop_rumble();
     std::fflush(g_log);
 #ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), 0);
@@ -162,6 +281,29 @@ float guest_float(uint32_t addr) { float v; uint32_t u = R32(addr); std::memcpy(
 void menu_update(Cpu* c) {
     const uint32_t menu = c->ecx, item = R32(menu + kMenuItem), repeat = R32(menu + kMenuRepeat);
     g_menu_update(c);
+    const bool ours = g_page == Page::Shown && menu == g_menu;
+    const uint32_t now = R32(menu + kMenuItem);
+    // A settings page with more rows than fit: when the highlight reaches the last place (or the
+    // first) and there are rows beyond it, the rows move instead and the highlight steps back, so
+    // the next row is always in view.
+    if (ours && item && now && now != item && page_rows() > kShownRows) {
+        const int last = kShownRows - 1;
+        const bool down = now == g_items[last] && item == g_items[last - 1] && g_scroll + kShownRows < page_rows();
+        const bool up = now == g_items[0] && item == g_items[1] && g_scroll > 0;
+        if (down || up) {
+            g_scroll += down ? 1 : -1;
+            for (int v = 0; v < kShownRows; v++) set_item_text(c, g_items[v], row_label(g_scroll + v));
+            W32(menu + kOptionsCursor, (uint32_t)(down ? last - 1 : 1));
+            const Cpu saved = *c;
+            c->eax = 0; c->ecx = now;
+            call(c, 0x57240, {menu});
+            c->eax = 1; c->ecx = item;
+            call(c, 0x57240, {menu});
+            *c = saved;
+            if (log_enabled("menu")) hle_log("[menu] settings: scrolled %s, first row shown is %d", down ? "down" : "up", g_scroll);
+        }
+        return;
+    }
     // Up or down was acted on this frame, and the highlight had nowhere to go.
     if (!item || R32(menu + kMenuItem) != item || repeat == kRepeatDelay || R32(menu + kMenuRepeat) != kRepeatDelay) return;
     if (R32(menu + kMenuBusy) || R32(menu + kMenuBusy2) || (R8(menu + 0x38) & 2)) return;
@@ -193,6 +335,10 @@ void menu_update(Cpu* c) {
     if (page == kMainMenuPage) W32(menu + kMainCursor, (uint32_t)target_row);
     if (page == kOptionsPage) W32(menu + kOptionsCursor, (uint32_t)target_row);
     if (log_enabled("menu")) hle_log("[menu] wrapped %s to row %d (page %u)", down ? "down" : "up", target_row, page);
+    if (ours && page_rows() > kShownRows) {     // and a scrolling page shows its other end
+        g_scroll = down ? 0 : page_rows() - kShownRows;
+        for (int v = 0; v < kShownRows; v++) set_item_text(c, g_items[v], row_label(g_scroll + v));
+    }
     const Cpu saved = *c;
     c->ecx = 0x43; c->edx = 0x148;
     call(c, 0xd57d0);                           // the menu's "moved" sound
@@ -203,11 +349,207 @@ void menu_update(Cpu* c) {
     *c = saved;
 }
 
+// ---- the pause menu ----
+// Its "Options" panel has seven fixed rows, three of them option pages, and no room for
+// more. Here it shows five: the three become one "Settings" row, which opens a list of
+// the game's three pages and ours. The panel draws rows 0-6 from fixed texts, so the
+// texts are changed (the last two rows get empty ones) and the panel's row number is
+// kept in step: what it calls row 4 is its row 6, "Quit".
+// The new pages are the game's own option-list panels (the kind its Display Options
+// page is), built and filled here; the game draws them, scrolls them, closes them on B
+// and frees them.
+const uint32_t kPauseUpdate = 0x70a90;
+const uint32_t kPauseTexts[] = {0x1d5d98, 0x1d5db8, 0x1d5dc8, 0x1d5dd8, 0x1d5de0};
+const char* const kPauseWas[] = {"Display Options", "Player Options", "Sound Options", "Quit", "Leave Game"};
+const uint32_t kPauseChild = 0x40, kPauseA = 0x48, kPauseStick = 0x4c, kPauseRow = 0x60;
+const uint32_t kPanelFlags = 0x38, kPanelVtbl = 0x44;
+const uint32_t kListSelected = 0x40, kListChild = 0x60, kListRepeat = 0x6c, kListPlayer = 0x78, kListA = 0x7c;
+const uint32_t kListKind = 0x80;                // ours: -1 the list of pages, else an index into kGroups
+const uint32_t kRowIndex = 0x50, kRowValue = 0xe0;
+const uint32_t kPanelUpdate = 0xfe900000;       // addresses of our own, for the panels' "update" and "draw" entries
+const uint32_t kPanelDraw = 0xfe900010;
+const uint32_t kGamePages[] = {0x73f10, 0x60220, 0x73af0};      // the game's Display, Player and Sound Options
+const char* const kGamePageNames[] = {"Display Options", "Player Options", "Sound Options"};
+const int kGamePageCount = 3;
+GuestFn g_pause_update = nullptr;
+bool g_pause_ready = false;
+
+uint32_t gcall(Cpu* c, uint32_t fn, uint32_t ecx, uint32_t edx, std::initializer_list<uint32_t> stack_args = {}) {
+    const Cpu saved = *c;
+    c->ecx = ecx;
+    c->edx = edx;
+    call(c, fn, stack_args);
+    const uint32_t result = c->eax;
+    *c = saved;
+    return result;
+}
+
+void set_row_value(uint32_t row, const Row& r) {
+    const int i = choice_index(r);
+    char* p = gptr(row + kRowValue);
+    if (i >= 0) std::snprintf(p, 0x40, "%s", r.choices[i].name);
+    else std::snprintf(p, 0x40, "Custom (%d)", setting_int(r.key));
+}
+
+uint32_t make_panel(Cpu* c, uint32_t parent, uint32_t player, int kind) {
+    static const uint32_t settings_title = fixed_label(kSettingsText);
+    static uint32_t titles[kGroupCount] = {};
+    static const uint32_t scratch = guest_alloc(128);
+    static uint32_t vtbl = 0;
+    if (!vtbl) {
+        // Display Options' entries, with our update and the base class's "a page I opened has closed".
+        const uint32_t fns[7] = {0x73e70, kPanelDraw, 0x6e350, kPanelUpdate, 0x55c20, 0x6e3d0, 0x6e410};
+        vtbl = guest_alloc(sizeof fns);
+        for (int i = 0; i < 7; i++) W32(vtbl + 4 * i, fns[i]);
+    }
+    const bool list = kind < 0;
+    if (!list && !titles[kind]) titles[kind] = fixed_label(kGroups[kind].title);
+    const uint32_t panel = gcall(c, 0x4cd50, 0x90, 0);
+    if (!panel) return 0;
+    std::memset(gptr(panel), 0, 0x90);
+    // player, panel type, title, row width and height, top, row spacing, footer text, left/right arrows.
+    // A row is a box for its value with its name under the box. A page of options uses the game's
+    // own measurements; the list of pages has no values, so its rows have no box and sit close together.
+    gcall(c, 0x6e780, panel, parent, {player, 0x17, list ? settings_title : titles[kind], 0xf0, list ? 2u : 0x36u,
+                                      list ? 0x50u : 0x5eu, list ? 0x30u : 0x6au, list ? 0xfu : 0x10u, list ? 0u : 1u});
+    W32(panel + kPanelVtbl, vtbl);
+    W32(panel + kListA, gcall(c, 0x43940, 0x1d6310, player));       // "UI Button A"
+    W32(panel + kListKind, (uint32_t)kind);
+    const int rows = list ? kGamePageCount + kPauseGroupCount : kGroups[kind].count;
+    uint32_t row = 0;
+    for (int i = 0; i < rows; i++) {
+        const char* text = !list ? kGroups[kind].rows[i].title : i < kGamePageCount ? kGamePageNames[i] : group_title(kPauseGroups[i - kGamePageCount]);
+        std::snprintf(gptr(scratch), 127, "%s", text);
+        row = gcall(c, 0x6f070, panel, row, {(uint32_t)i, list ? 0u : 2u, scratch, (uint32_t)i});
+        if (!row) break;
+        if (!list) set_row_value(row, kGroups[kind].rows[i]);
+        gcall(c, 0x6e420, panel, row, {i == 0 ? 1u : 0u});
+    }
+    return panel;
+}
+
+// A panel's draw function (panel in ecx). The base class draws its own title and footer under a
+// page it has opened; here the opened page is drawn alone.
+void panel_draw(Cpu* c) {
+    const uint32_t panel = c->ecx, child = R32(panel + kListChild);
+    if (!child) gcall(c, 0x6e960, panel, c->edx);
+    else if (!(R8(panel + kPanelFlags) & 1)) gcall(c, R32(R32(child + kPanelVtbl) + 4), child, 0);
+    c->esp += 4;
+}
+
+// A panel's every-frame function (panel in ecx): the base class moves the highlight and
+// handles B; A, and left or right on a page of options, are handled here.
+void panel_update(Cpu* c) {
+    const uint32_t panel = c->ecx;
+    gcall(c, 0x6ed10, panel, c->edx);
+    c->esp += 4;
+    if ((R8(panel + kPanelFlags) & 2) || R32(panel + kListChild)) return;
+    const uint32_t selected = R32(panel + kListSelected), a_input = R32(panel + kListA);
+    if (!selected) return;
+    const int kind = (int)R32(panel + kListKind), index = (int)R32(selected + kRowIndex);
+    const uint32_t player = (uint32_t)(int32_t)(int8_t)R8(panel + kListPlayer);
+    const bool a = a_input && guest_float(a_input + 0x14) != 0;
+    if (kind < 0) {
+        if (!a || index < 0 || index >= kGamePageCount + kPauseGroupCount) return;
+        gcall(c, 0x441a0, player, 4);
+        const uint32_t child = index < kGamePageCount ? gcall(c, kGamePages[index], 0, panel, {player})
+                                                      : make_panel(c, panel, player, kPauseGroups[index - kGamePageCount]);
+        if (log_enabled("menu")) hle_log("[menu] pause settings: opened row %d (%08x)", index, child);
+        if (!child) return;
+        W32(panel + kListChild, child);
+        W32(panel + kPanelFlags, R32(panel + kPanelFlags) | 0x80);
+        gcall(c, 0xd57d0, 0x43, 0x13d);
+        return;
+    }
+    if (kind >= kGroupCount || index < 0 || index >= kGroups[kind].count) return;
+    int step = a ? 1 : 0;
+    if (!step && guest_float(panel + kListRepeat) <= 0) {
+        const uint32_t sideways = gcall(c, 0x43940, 0x1d623c, player);     // "UI Left/Right"
+        const float v = sideways ? guest_float(sideways + 0x14) : 0;
+        if (std::fabs(v) > guest_float(kStickThreshold)) {
+            step = v > 0 ? 1 : -1;
+            W32(panel + kListRepeat, kRepeatDelay);
+        }
+    }
+    if (!step) return;
+    const Row& r = kGroups[kind].rows[index];
+    const int now = choice_index(r);
+    apply(r, r.choices[((now < 0 ? 0 : now + step) + r.count) % r.count].value);
+    set_row_value(selected, r);
+    if (log_enabled("menu")) hle_log("[menu] pause settings: %s: %s", r.title, gptr(selected + kRowValue));
+    if (a) gcall(c, 0x441a0, player, 4);
+    gcall(c, 0xd57d0, 0x43, 0x148);
+}
+
+// The pause panel's every-frame function (panel in ecx).
+void pause_update(Cpu* c) {
+    const uint32_t panel = c->ecx;
+    if (!g_pause_ready || R32(panel + kPauseChild) || (R8(panel + kPanelFlags) & 2)) { g_pause_update(c); return; }
+    // The last row is "Leave Game" for a second player who can drop out, as in the original.
+    bool leave = false;
+    if (R32(0x23d874) != 1) {
+        const uint32_t level = gcall(c, 0x23450, 0, 0);
+        leave = level && gcall(c, 0x27940, R32(level + 0xc), 0x2000000) != 0;
+    }
+    std::strcpy(gptr(kPauseTexts[1]), leave ? "Leave Game" : "Quit");
+    int row = (int8_t)R8(panel + kPauseRow);
+    if (row < 0 || row > 4) { row = row < 0 ? 0 : 4; W8(panel + kPauseRow, (uint8_t)row); }
+    if (log_enabled("menu")) {
+        static int logged = -1;
+        if (row != logged) hle_log("[menu] pause: row %d", row);
+        logged = row;
+    }
+    const uint32_t a_input = R32(panel + kPauseA), stick = R32(panel + kPauseStick);
+    if (a_input && guest_float(a_input + 0x14) != 0) {
+        if (row == 2) {                         // "Settings"
+            const uint32_t player = gcall(c, R32(R32(panel + kPanelVtbl) + 0x18), panel, 0);
+            gcall(c, 0x441a0, player, 4);
+            const uint32_t child = make_panel(c, panel, player, -1);
+            if (log_enabled("menu")) hle_log("[menu] pause: opened settings (%08x)", child);
+            if (child) {
+                W32(panel + kPauseChild, child);
+                W32(panel + kPanelFlags, R32(panel + kPanelFlags) | 0x80);
+                gcall(c, 0xd57d0, 0x43, 0x13d);
+            }
+            c->esp += 4;
+            return;
+        }
+        if (row == 4) W8(panel + kPauseRow, 6);     // the panel's own number for "Quit"
+        g_pause_update(c);
+        if (row == 4) W8(panel + kPauseRow, 4);
+        return;
+    }
+    // Moving off either end: start from the row that makes the panel's own step land right.
+    const float push = stick ? guest_float(stick + 0x14) : 0;
+    const bool moving = std::fabs(push) > guest_float(kStickThreshold);
+    const int from = moving && push > 0 && row == 4 ? 6 : moving && push < 0 && row == 0 ? 5 : row;
+    if (from != row) W8(panel + kPauseRow, (uint8_t)from);
+    g_pause_update(c);
+    if (from != row && (int8_t)R8(panel + kPauseRow) == from) W8(panel + kPauseRow, (uint8_t)row);
+}
+
 }  // namespace
 
 void menu_install() {
+    // "Download Content" started a second program on the disc that fetched content from Xbox Live, a
+    // service that closed in 2010; starting it here just ended the game. The menu finds what to do by
+    // comparing the chosen entry's text, so spoiling its copy of this text makes the entry do nothing.
+    const uint32_t kDownloadCompare = 0x1d0448;
+    if (!std::strcmp(gptr(kDownloadCompare), "Download Content")) *gptr(kDownloadCompare) = 1;
     g_menu_update = lookup(kMenuUpdate);
     if (g_menu_update) register_fn(kMenuUpdate, menu_update);
+    g_pause_update = lookup(kPauseUpdate);
+    g_pause_ready = g_pause_update != nullptr;
+    for (int i = 0; i < 5; i++) g_pause_ready &= !std::strcmp(gptr(kPauseTexts[i]), kPauseWas[i]);
+    if (g_pause_ready) {
+        std::strcpy(gptr(kPauseTexts[0]), kSettingsText);
+        std::strcpy(gptr(kPauseTexts[1]), "Quit");
+        for (int i = 2; i < 5; i++) *gptr(kPauseTexts[i]) = 0;
+        register_fn(kPauseUpdate, pause_update);
+        register_fn(kPanelUpdate, panel_update);
+        register_fn(kPanelDraw, panel_draw);
+    }
+    hle_log("[menu] pause menu settings: %s", g_pause_ready ? "installed" : "not installed (unexpected menu texts)");
 }
 
 // Adds one menu item: previous item, row and text on the stack (popped by the
@@ -216,6 +558,7 @@ void menu_install() {
 void wrap_00057330(Cpu* c) {
     static const GuestFn add_item = lookup(0x57330);
     static const uint32_t exit_label = fixed_label(kExitText), settings_label = fixed_label(kSettingsText);
+    static const uint32_t add_dlc_label = guest_alloc(32);
     const uint32_t row = R32(c->esp + 8), label = R32(c->esp + 12), menu = c->ebx;
     auto add = [&](uint32_t r, uint32_t text) {
         c->esp -= 16;
@@ -228,19 +571,32 @@ void wrap_00057330(Cpu* c) {
     if (row == 0 && label != kDownloadLabel) g_page = Page::None;       // some other page is being built
     const bool settings = g_page == Page::Opening && menu == g_menu && row < 4 &&
                           (row != 0 || label == kDownloadLabel);
-    if (settings) {                     // the Options page's four rows become the first four settings
-        if (row == 0) W32(menu + kOptionsCursor, 0);        // start on the first row (the page may have fewer rows)
-        W32(c->esp + 12, row_label((int)row));
-        add_item(c);
-        g_items[row] = c->eax;
+    if (settings) {                     // the Options page's four rows become the first four of ours
+        const int rows = shown_rows();
+        if (row == 0) {
+            std::memset(g_items, 0, sizeof g_items);
+            W32(menu + kOptionsCursor, place_of(g_start_row));
+        }
+        if ((int)row < rows) {
+            W32(c->esp + 12, row_label(g_scroll + (int)row));
+            add_item(c);
+            g_items[row] = c->eax;
+        } else {                        // our page is shorter: this row is left out
+            c->eax = R32(c->esp + 4);   // "the item just added" stays the one before
+            c->esp += 16;
+        }
         if (row == 3) {
-            for (int r = 4; r < kRowCount; r++) {
-                add((uint32_t)r, row_label(r));
+            for (int r = 4; r < rows; r++) {
+                add((uint32_t)r, row_label(g_scroll + r));
                 g_items[r] = c->eax;
             }
             g_page = Page::Shown;
         }
         return;
+    }
+    if (row == 0 && label == kDownloadLabel) {      // "Download Content" needed Xbox Live
+        std::strcpy(gptr(add_dlc_label), dlc_entry_text());
+        W32(c->esp + 12, add_dlc_label);
     }
     add_item(c);
     if (row == 3 && label == kOptionsLabel) add(4, exit_label);
@@ -249,7 +605,8 @@ void wrap_00057330(Cpu* c) {
 
 // Opens a menu page (menu in eax, page on the stack). Any main menu entry the
 // original doesn't recognise opens the Options page, "Exit Game" included.
-// Leaving the settings page (B asks for the main menu) returns to Options.
+// Leaving a settings page (B asks for the main menu) goes back one step: from a
+// page of options to the list of pages, and from that list to Options.
 void wrap_00057440(Cpu* c) {
     static const GuestFn open_page = lookup(0x57440);
     const uint32_t menu = c->eax, page = R32(c->esp + 4);
@@ -258,10 +615,27 @@ void wrap_00057440(Cpu* c) {
         if (item && !std::strcmp(gptr(item + kItemLabel), kExitText)) quit();
     }
     if (g_page == Page::Shown && menu == g_menu) {
-        g_page = Page::None;
         W32(c->esp + 4, kOptionsPage);
-        W32(menu + kOptionsCursor, 4);  // back on "Display Settings"
+        if (g_group == kDlcPage) {      // back to Options, on "Add DLC Content"
+            g_group = -1;
+            g_page = Page::None;
+            W32(menu + kOptionsCursor, 0);
+        } else if (g_pick >= 0) {       // from a list of choices back to its option
+            g_start_row = (uint32_t)g_pick;
+            g_pick = -1;
+            g_page = Page::Opening;
+            W32(menu + kOptionsCursor, place_of(g_start_row));
+        } else if (g_group >= 0) {      // from a page of options back to the list of pages
+            g_start_row = (uint32_t)g_group;
+            g_group = -1;
+            g_page = Page::Opening;
+            W32(menu + kOptionsCursor, place_of(g_start_row));
+        } else {
+            g_page = Page::None;
+            W32(menu + kOptionsCursor, 4);  // back on "Settings"
+        }
     }
+    if (log_enabled("menu")) hle_log("[menu] page %u (settings page %d)", R32(c->esp + 4), g_page == Page::Opening ? g_group : -2);
     open_page(c);
 }
 
@@ -274,23 +648,68 @@ void wrap_000441a0(Cpu* c) {
     if (!from_menu || R32(menu + kMenuPage) != kOptionsPage) return;
     const uint32_t item = R32(menu + kMenuItem);
     if (!item) return;
-    if (g_page == Page::Shown && menu == g_menu) {
-        for (int r = 0; r < kRowCount; r++) {
-            if (g_items[r] != item) continue;
-            const Row& row = kRows[r];
-            apply(row, row.choices[(choice_index(row) + 1) % row.count].value);
-            set_item_text(c, item, row_label(r));
-            return;
-        }
-        return;
-    }
-    if (g_page == Page::None && !std::strcmp(gptr(item + kItemLabel), kSettingsText)) {
-        g_page = Page::Opening;         // the page is built once the current one has slid away
+    auto open = [&](int group, int pick, uint32_t start_row) {     // the page is built once the current one has slid away
+        g_group = group;
+        g_pick = pick;
+        g_start_row = start_row;
+        g_page = Page::Opening;
         g_menu = menu;
         const Cpu saved = *c;
         c->eax = menu;
         call(c, 0x57440, {kOptionsPage});
         *c = saved;
+    };
+    if (g_page == Page::Shown && menu == g_menu) {
+        for (int v = 0; v < shown_rows(); v++) {
+            if (g_items[v] != item) continue;
+            const int r = g_scroll + v;
+            if (g_group == kDlcPage) {
+#if defined(_WIN32) || defined(__ANDROID__)
+                if (r == 0 && kernel_dlc_installed() < kDlcPacks) {
+#ifdef _WIN32
+                    gpu::windows_add_dlc(kernel_dlc_root());
+#else
+                    gpu::android_add_dlc(kernel_dlc_root());
+#endif
+                    set_item_text(c, g_items[0], row_label(0));
+                    if (log_enabled("menu")) hle_log("[menu] DLC: %s", dlc_entry_text());
+                }
+#endif
+                return;
+            }
+            if (g_group < 0) {
+                if (log_enabled("menu")) hle_log("[menu] settings: opening %s", kGroups[r].title);
+                open(r, -1, 0);
+                return;
+            }
+            if (g_pick >= 0) {          // a choice from the list: take it and go back to the option
+                const Row& row = kGroups[g_group].rows[g_pick];
+                apply(row, row.choices[r].value);
+                if (log_enabled("menu")) hle_log("[menu] settings: %s: %s", row.title, row.choices[r].name);
+                open(g_group, -1, (uint32_t)g_pick);
+                return;
+            }
+            const Row& row = kGroups[g_group].rows[r];
+            if (row.list) {             // the highlight starts on the choice in use
+                if (log_enabled("menu")) hle_log("[menu] settings: listing %s", row.title);
+                open(g_group, r, (uint32_t)std::max(choice_index(row), 0));
+                return;
+            }
+            apply(row, row.choices[(choice_index(row) + 1) % row.count].value);
+            set_item_text(c, item, row_label(r));
+            if (log_enabled("menu")) hle_log("[menu] settings: %s", gptr(row_label(r)));
+            return;
+        }
+        return;
+    }
+    if (g_page == Page::None && is_dlc_entry(gptr(item + kItemLabel))) {
+        if (log_enabled("menu")) hle_log("[menu] opening the DLC page (%s)", gptr(item + kItemLabel));
+        if (kDlcRows) open(kDlcPage, -1, 0);
+        return;
+    }
+    if (g_page == Page::None && !std::strcmp(gptr(item + kItemLabel), kSettingsText)) {
+        if (log_enabled("menu")) hle_log("[menu] settings: opening the list of pages");
+        open(-1, -1, 0);
     }
 }
 

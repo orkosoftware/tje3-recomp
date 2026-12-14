@@ -24,11 +24,21 @@ enum : uint32_t {
 };
 uint32_t window_keys();
 
+#ifdef _WIN32
+// import_win32.cpp: first-start setup from the player's own disc. Shows a window, or with a
+// disc image or folder named in from, copies from there without one. False if it wasn't finished.
+bool windows_import_game(const std::string& from);
+// Asks for a folder of downloadable content, copies the packs in it to dlc_root, says what it
+// found, and offers to restart the game, which it needs to use them.
+void windows_add_dlc(const std::string& dlc_root);
+#endif
+
 #ifdef __ANDROID__
 struct HandheldPad { float lx, ly, rx, ry, lt, rt; };      // sticks -1..1 (y down), triggers 0..1
 HandheldPad window_pad(int port);       // port 0..3
 uint32_t window_port_keys(int port);    // KEY_* bits held on that port's controller
 uint32_t window_ports();                // ports with a controller (bit per port)
+void window_rumble(int port, uint16_t left, uint16_t right);   // that port's motors, 0..65535 each
 bool window_foreground();
 void window_wait_foreground();          // returns once the player is back in the app
 void android_surface_lost();            // vulkan.cpp
@@ -41,6 +51,7 @@ bool android_take_tap(float* x, float* y);      // a finished touch, in screen p
 void android_finish();                  // closes the app the way Android expects; does not return
 uint32_t android_take_pressed();        // KEY_* bits pressed since the last call
 bool android_import_game(const std::string& files);     // android_import.cpp: first-launch setup from the player's disc
+void android_add_dlc(const std::string& dlc_root);      // the player picks a folder of content packs, from the game's menu
 #endif
 
 }  // namespace tje::gpu

@@ -118,7 +118,7 @@ Surface* g_cur_depth = nullptr;
 Surface* g_back = nullptr;                       // what Swap shows
 uint32_t g_rt_w = 0, g_rt_h = 0;                 // current target, in Vulkan pixels
 
-// Picture options (tje3.ini), re-read every frame so they apply while playing.
+// Picture options (the Settings menu), re-read every frame so they apply while playing.
 struct Video {
     int mode = 0;             // 0 original 4:3, 1 widescreen, 2 stretch, 3 sharp
     int scale = 2;            // render target pixels per Xbox pixel
@@ -612,7 +612,8 @@ Surface* get_surface(uint32_t addr, uint32_t nw, uint32_t nh, bool depth) {
     if (sf->wide) w = ((uint32_t)(w * g_video.wide + 0.5f) + 1) & ~1u;
     if (depth) {
         if (!make_image(w, h, 1, false, g_depth_format,
-                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        VK_IMAGE_ASPECT_DEPTH_BIT,
                         sf->img))
             return nullptr;
         sf->sample_view = sf->img.view;      // depth aspect: for sampling
@@ -647,6 +648,24 @@ Surface* find_surface(uint32_t addr, uint32_t nw, uint32_t nh) {
 void layout_to(VkCommandBuffer cb, Surface* sf, VkImageLayout to) {
     if (sf->layout == to) return;
     VkImageAspectFlags aspect = sf->depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    if (sf->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        // A new render target holds nothing in particular, and the game does not clear every target
+        // before drawing on it or reading it. Some cards hand out empty memory; others (AMD) show
+        // whatever was there as blocks and bars. So a new target starts cleared: colour to nothing,
+        // depth to the far end.
+        barrier(cb, sf->img.image, aspect, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageSubresourceRange range{aspect, 0, 1, 0, 1};
+        if (sf->depth) {
+            VkClearDepthStencilValue far_end{1.0f, 0};
+            vkCmdClearDepthStencilImage(cb, sf->img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far_end, 1, &range);
+        } else {
+            VkClearColorValue nothing{};
+            vkCmdClearColorImage(cb, sf->img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &nothing, 1, &range);
+        }
+        sf->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        if (to == sf->layout) return;
+    }
     barrier(cb, sf->img.image, aspect, 1, 1, sf->layout, to, VK_ACCESS_MEMORY_WRITE_BIT,
             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
@@ -898,6 +917,8 @@ VkCommandBuffer upload_cmd() {
     return f.upload;
 }
 
+float g_vp_shift = 0.0f;                         // how far sideways the viewport is set for the current draws
+
 void begin_pass() {
     begin_frame();
     if (g_in_pass) return;
@@ -912,6 +933,7 @@ void begin_pass() {
     vkCmdBeginRenderPass(f.cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
     VkViewport vp{0, 0, (float)g_rt_w, (float)g_rt_h, 0.0f, 1.0f};
     vkCmdSetViewport(f.cmd, 0, 1, &vp);
+    g_vp_shift = 0.0f;
     VkRect2D sc{{0, 0}, {g_rt_w, g_rt_h}};
     vkCmdSetScissor(f.cmd, 0, 1, &sc);
     g_in_pass = true;
@@ -1810,6 +1832,14 @@ void draw(const Draw& d) {
     if (d.tex[0].addr) flat_scale = -flat_scale;
     float pc[4] = {d.surface_w, d.surface_h, d.zmax, flat_scale};
     vkCmdPushConstants(cb, g_pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, pc);
+    {   // A player's panel sits at the screen's edge in widescreen: the same picture, moved over.
+        const float shift = d.flat && g_cur_color->wide ? d.shift / d.surface_w * g_rt_w / g_video.wide : 0.0f;
+        if (shift != g_vp_shift) {
+            g_vp_shift = shift;
+            VkViewport vp{shift, 0, (float)g_rt_w, (float)g_rt_h, 0.0f, 1.0f};
+            vkCmdSetViewport(cb, 0, 1, &vp);
+        }
+    }
     {   // Nothing draws outside the game's viewport (a player's part of a split screen).
         VkRect2D sc{{0, 0}, {g_rt_w, g_rt_h}};
         if (d.clip[2] > d.clip[0] && d.clip[3] > d.clip[1]) {

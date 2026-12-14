@@ -22,6 +22,7 @@ void mem_watch_writes(uint32_t addr, uint32_t len); // debugging: log the first 
 void mem_watch_dword(uint32_t addr);                // debugging: log every write to one dword
 uint32_t guest_alloc(uint32_t size, uint32_t align = 16);       // general (pool / virtual)
 uint32_t guest_alloc_contiguous(uint32_t size, uint32_t align = 0x1000);   // "physical" memory
+void guest_contiguous_stats(uint32_t* used, uint32_t* free_bytes, uint32_t* largest, uint32_t* pieces);
 uint32_t guest_alloc_size(uint32_t addr);          // size of a guest_alloc block (0 if unknown)
 void guest_free(uint32_t addr);
 inline char* gptr(uint32_t a) { return (char*)(g_mem + a); }
@@ -29,7 +30,10 @@ std::string guest_cstr(uint32_t a, size_t max = 4096);
 
 // Guest memory regions.
 constexpr uint32_t kPoolBase = 0x01000000, kPoolEnd = 0x70000000;
-constexpr uint32_t kContigBase = 0x80000000, kContigEnd = 0x84000000;   // 64 MB, like the Xbox
+// The console has 64 MB of this and the game fits, but only just: after many levels in one sitting
+// the free space is in pieces and a level's one big block (17.5 MB) no longer fits anywhere. Twice
+// the room, as a development console has, leaves a piece that size free whatever came before.
+constexpr uint32_t kContigBase = 0x80000000, kContigEnd = 0x88000000;
 constexpr uint32_t kKernelData = 0x8f000000;       // kernel data exports, KPCRs
 constexpr uint32_t kKernelThunks = 0xfe000000;     // fake addresses of kernel functions
 

@@ -1,4 +1,4 @@
-// Player options, kept in <user dir>/tje3.ini as "key = value" lines.
+// Player options, kept with the saved games in <user dir>/settings.ini as "key = value" lines.
 #pragma once
 #include <string>
 

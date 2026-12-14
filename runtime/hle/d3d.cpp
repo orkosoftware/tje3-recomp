@@ -14,10 +14,12 @@
 // (guest address - 0x80000000) once registered.
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -67,6 +69,8 @@ uint32_t g_pixel_shader = 0;              // handle from CreatePixelShader (0 = 
 uint32_t g_texture_factor = 0, g_fog_color = 0, g_shadow_func = 0x203;
 uint32_t g_ps_constants[8];               // SetPixelShaderConstant values (D3DCOLOR), per register
 uint8_t g_ps_constants_set = 0;           // registers set since SetPixelShader
+int g_hud = 0;                            // a player's panel is being drawn (1: its place not yet known, 2: known)
+float g_hud_shift = 0;                    // how far sideways it goes in widescreen, in the 2D camera's units (640 across)
 uint32_t g_dump_frame = 0;                // TJE_DRAW_FRAME: log every draw of this frame
 uint32_t g_constant_mode = 0;
 int32_t g_viewport[4] = {};         // SetViewport's rectangle {x1, y1, x2, y2}; x2 = 0: the whole target
@@ -366,9 +370,17 @@ void build_draw(gpu::Draw& d, uint32_t prim, uint32_t count) {
     d.surface_h = (float)rt.height;
     std::memcpy(d.clip, g_viewport, sizeof d.clip);
     d.flat = R32(kActiveCamera + 0x3c) == 0x3f800000;     // an orthographic projection: the game's 2D camera
+    d.shift = d.flat && g_hud == 2 ? g_hud_shift : 0;
     d.zmax = g_zbuffer ? depth_range(describe(g_zbuffer).format) : 16777215.0f;
     d.fog_color = g_fog_color;
 }
+
+}  // namespace
+
+// While the game draws a player's panel (hle/gameplay.cpp): its place in a widescreen picture.
+void hud_panel(bool drawing) { g_hud = drawing ? 1 : 0; }
+
+namespace {
 
 void log_draw_once(const char* what, const gpu::Draw& d) {
     if (g_dump_frame && g_frames == g_dump_frame && std::getenv("TJE_DUMP_TEX")) {
@@ -765,6 +777,26 @@ void hle_0016bcb0(Cpu* c) { D3DLOG(c, "D3DDevice_DrawVerticesUP");
     build_draw(d, A(c, 0), A(c, 1));
     d.up_data = (const uint8_t*)gptr(A(c, 2));
     d.streams[0].stride = A(c, 3);
+    if (g_hud == 1 && d.flat && d.count && d.streams[0].stride >= 8 && d.clip[2] > d.clip[0]) {
+        // The panel's first picture says which side it belongs to.
+        float lo = 1e9f, hi = -1e9f;
+        for (uint32_t v = 0; v < d.count; v++) {
+            float x;
+            std::memcpy(&x, d.up_data + v * d.streams[0].stride + d.attrs[0].offset, 4);
+            lo = std::min(lo, x);
+            hi = std::max(hi, x);
+        }
+        // The first player's is at the left, and keeps its distance from that edge. A second
+        // player's on a shared screen starts at the middle; it goes to the right corner, as far
+        // from that edge as the first is from the left (a panel is 141 across, 47 from the edge).
+        const float width = (float)(d.clip[2] - d.clip[0]), at = ((lo + hi) / 2 - d.clip[0]) / width;
+        const float extra = width * (gpu::wide_factor() - 1.0f) / 2;        // what widescreen adds at each side
+        g_hud_shift = extra <= 0 ? 0 : at < 1.0f / 3 ? -extra : (d.clip[0] + width + extra - 47.0f - 141.0f) - lo;
+        g_hud = 2;
+        static float said = -1;
+        if (said != lo) { said = lo; hle_log("[d3d] a player's panel (%g to %g across) moves %g in widescreen", lo, hi, g_hud_shift); }
+        d.shift = g_hud_shift;
+    }
     log_draw_once("DrawVerticesUP", d);
     static uint32_t watched[4];
     if (std::getenv("TJE_WATCH_MOVIE") && d.tex[0].format == 0x1e && d.tex[0].width == 640 &&

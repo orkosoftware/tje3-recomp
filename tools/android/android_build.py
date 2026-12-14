@@ -1,4 +1,4 @@
-"""Builds and signs the Android APK. Used by setup on the player's PC and by build_apk.py.
+"""Builds and signs the Android APK. Used by the release kit and by build_apk.py.
 
 The player needs only Google's NDK, which they download themselves: the APK's
 manifest and resources come ready-made in the release, and packaging and

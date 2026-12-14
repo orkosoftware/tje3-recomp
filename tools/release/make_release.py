@@ -1,6 +1,11 @@
-"""Assemble a release: the public source folder and the Windows package.
+"""Assemble a release: the public source folder, the Windows zip and the Android app.
 
-Usage: python make_release.py --out <dir> --vulkan <Vulkan SDK dir> [--version v1.0.0] [--no-zip]
+Usage: python make_release.py --out <dir> --vulkan <Vulkan SDK dir> --android-sdk <dir> --shaderc <dir>
+                              --lifted <build/recomp_all> [--version v2.0.0] [--no-zip]
+
+The Windows program and the Android app hold the game's program in translated
+form, and none of the game's files: each asks for the player's own copy on
+first start. The source folder holds neither.
 
 Only files named here are copied, so nothing else in a working copy can get in.
 Afterwards every file is scanned for the game's bytes and for private names,
@@ -9,12 +14,14 @@ Windows user, and optionally userdata/private_names.txt, one per line), so
 they never appear in this script.
 """
 import argparse
+import concurrent.futures
 import fnmatch
 import getpass
 import glob
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -25,17 +32,11 @@ GAME_DATA = os.path.join(REPO, "original", "xiso_extracted")
 TOOLS = ["tools/recomp/build_game.py", "tools/recomp/lift.py", "tools/recomp/gen_hle_stubs.py",
          "tools/emu/xbe_image.py", "tools/xdvdfs_extract.py", "tools/xbox_texture.py",
          "tools/android/android_build.py", "tools/android/build_apk.py", "tools/android/AndroidManifest.xml"]
-RELEASE_TOOLS = ["setup.py", "launcher.cpp", "launcher_home.inc", "launcher.rc", "launcher.manifest", "launcher.ico", "make_release.py", "README_PUBLIC.md"]
+RELEASE_TOOLS = ["make_release.py", "README_PUBLIC.md"]
+RUNTIME_SOURCES = ("main", "runtime", "kernel", "trace", "sched", "settings", "audio_out")
+SYSTEM_LIBS = ("winmm", "kernel32", "user32", "gdi32", "shell32", "ole32", "oleaut32", "uuid", "advapi32", "comctl32", "comdlg32")
 NEVER_ANYWHERE = ["*.xbe", "*.iso", "*.xbx", "*.dmp", "lifted_*", "hle_libs_generated*"]
 NEVER_OURS = ["*.o", "*.obj", "*.pdb"]      # the compiler's own start-up objects are fine
-PYTHON_DLLS = ["_ctypes.pyd", "libffi-8.dll", "_queue.pyd", "select.pyd",
-               "_socket.pyd", "_ssl.pyd", "libssl-3.dll", "libcrypto-3.dll",
-               "unicodedata.pyd"]               # the last five: fetching Google's NDK
-PYTHON_SKIP_LIB = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "venv", "site-packages", "pydoc_data",
-                   "__pycache__", "__phello__", "wsgiref", "xmlrpc", "dbm", "sqlite3", "curses"}
-TOOLCHAIN_DIRS = ["include", "x86_64-w64-mingw32"]
-SKIP_CLANG_TOOLS = ("clang-tidy", "clang-format", "clang-query", "clang-scan-deps", "clang-apply", "clang-include",
-                    "clang-repl", "clangd", "clang-check", "clang-doc", "clang-move", "clang-reorder", "clang-rename")
 
 
 def copy(src, dst):
@@ -82,118 +83,109 @@ def public_repo(dst):
         f.write("/build/\n/original/\n/userdata/\n*.iso\n*.xbe\n*.xbx\n__pycache__/\n")
 
 
-def build_launcher(dst):
-    here = os.path.join(REPO, "tools", "release")
-    tmp = os.path.join(os.path.dirname(dst), "launcher_res.o")
-    subprocess.run(["llvm-windres", "launcher.rc", "-o", tmp], cwd=here, check=True)
-    # Not stripped, and with no build date inside: the same source gives the same file every time, so
-    # the launcher only changes between releases when its own source does.
-    subprocess.run(["clang++", "-O2", "-municode", "-mwindows", "-static", "-std=gnu++17", "-Wl,--no-insert-timestamp",
-                    f"-ffile-prefix-map={REPO}=.", "launcher.cpp", tmp, "-lcomctl32", "-lcomdlg32", "-lshell32",
-                    "-lole32", "-luuid", "-ldwmapi", "-luxtheme", "-lgdi32", "-o", dst], cwd=here, check=True)
-    os.remove(tmp)
-
-
-def add_python(dst, licenses):
-    base = sys.base_prefix
-    for f in ("python.exe", "python314.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
-        copy(os.path.join(base, f), os.path.join(dst, f))
-    for f in PYTHON_DLLS:
-        copy(os.path.join(base, "DLLs", f), os.path.join(dst, "DLLs", f))
-    lib = os.path.join(base, "Lib")
-    for root, dirs, names in os.walk(lib):
-        dirs[:] = [d for d in dirs if d not in PYTHON_SKIP_LIB]
-        for n in names:
-            if not n.endswith(".pyc"):
-                copy(os.path.join(root, n), os.path.join(dst, "Lib", os.path.relpath(root, lib), n))
-    import capstone
-    cap = os.path.dirname(capstone.__file__)
-    for root, dirs, names in os.walk(cap):
-        dirs[:] = [d for d in dirs if d != "__pycache__" and d != "include"]
-        for n in names:
-            if not n.endswith((".pyc", ".lib", ".a")):
-                copy(os.path.join(root, n), os.path.join(dst, "Lib", "site-packages", "capstone", os.path.relpath(root, cap), n))
-    with open(os.path.join(dst, "python314._pth"), "w", newline="\n") as f:
-        f.write("Lib\nDLLs\nLib/site-packages\n")
-    copy(os.path.join(base, "LICENSE.txt"), os.path.join(licenses, "python.txt"))
-    site = os.path.dirname(cap)
-    for d in os.listdir(site):
-        if d.lower().startswith("capstone-") and d.endswith(".dist-info"):
-            for root, _dirs, names in os.walk(os.path.join(site, d)):
-                for n in names:
-                    if "licen" in n.lower():
-                        copy(os.path.join(root, n), os.path.join(licenses, "capstone.txt"))
-
-
-def add_toolchain(dst, licenses):
-    base = os.path.dirname(os.path.dirname(shutil.which("clang++")))
-    for n in os.listdir(os.path.join(base, "bin")):
-        low = n.lower()
-        keep = low.endswith(".cfg") or low in ("lld.exe", "ld.lld.exe", "ld.exe") or \
-            (low.endswith(".dll") and not low.startswith(("liblldb", "libpython"))) or \
-            (low.startswith("clang") and low.endswith(".exe") and not low.startswith(SKIP_CLANG_TOOLS))
-        if keep:
-            copy(os.path.join(base, "bin", n), os.path.join(dst, "bin", n))
-    for d in TOOLCHAIN_DIRS:
-        shutil.copytree(os.path.join(base, d), os.path.join(dst, d))
-    clang = os.path.join(base, "lib", "clang")
-    for root, _dirs, names in os.walk(clang):
-        rel = os.path.relpath(root, clang)
-        for n in names:
-            parts = rel.split(os.sep)
-            if len(parts) > 1 and parts[1] == "lib" and (os.path.basename(root) != "windows" or "x86_64" not in n):
-                continue
-            copy(os.path.join(root, n), os.path.join(dst, "lib", "clang", rel, n))
-    copy(os.path.join(base, "LICENSE.TXT"), os.path.join(licenses, "llvm-mingw.txt"))
-
-
-def add_third_party(setup, vulkan, licenses):
-    inc = os.path.join(vulkan, "Include")
-    out = os.path.join(setup, "src", "third_party", "include")
-    for sub in ("vulkan", "shaderc", "vk_video"):
-        for n in os.listdir(os.path.join(inc, sub)):
-            if n.endswith(".h"):
-                copy(os.path.join(inc, sub, n), os.path.join(out, sub, n))
-    copy(os.path.join(vulkan, "Bin", "shaderc_shared.dll"), os.path.join(setup, "shaderc_shared.dll"))
-    copy(os.path.join(vulkan, "Licenses", "LICENSE.txt"), os.path.join(licenses, "vulkan-sdk.txt"))
-    with open(os.path.join(licenses, "NOTICE.txt"), "w", newline="\n") as f:
-        f.write("shaderc_shared.dll: Copyright The Shaderc Authors, Apache License 2.0.\n"
-                "Vulkan headers: Copyright The Khronos Group Inc., Apache License 2.0 or MIT.\n"
-                "The text of the Apache License 2.0 is in llvm-mingw.txt and at "
-                "https://www.apache.org/licenses/LICENSE-2.0\n")
-
-
-def add_android(setup, sdk, shaderc, licenses):
-    """What setup needs for an APK, apart from the NDK the player fetches: the
-    open-source shader compiler, built ahead, and the app's manifest and resources."""
-    sys.path[:0] = [os.path.join(REPO, "tools", "android"), os.path.join(REPO, "tools")]
-    import android_build
+def title_icon(path):
+    """The program's icon: the game's own title image, read from the disc at release time (as for
+    the Android app). It isn't kept in the source, whose tje3.ico is the project's own drawing."""
+    sys.path[:0] = [os.path.join(REPO, "tools"), os.path.join(REPO, "tools", "emu")]
     import xbox_texture
-    newest = lambda pattern: sorted(glob.glob(pattern))[-1]
-    ndk = newest(os.path.join(sdk, "ndk", "*"))
-    strip = os.path.join(android_build.ndk_bin(ndk), "llvm-strip.exe")
-    out = os.path.join(setup, "android")
-    os.makedirs(os.path.join(out, "shaderc"))
-    for lib in glob.glob(os.path.join(shaderc, "*.a")):
-        dst = os.path.join(out, "shaderc", os.path.basename(lib))
-        shutil.copyfile(lib, dst)
-        subprocess.run([strip, "--strip-debug", dst], check=True)
-    work = os.path.join(os.path.dirname(setup), "..", "android_skeleton")
-    os.makedirs(work, exist_ok=True)
-    skeleton = android_build.make_skeleton(os.path.join(newest(os.path.join(sdk, "build-tools", "*")), "aapt2.exe"),
-                                           os.path.join(newest(os.path.join(sdk, "platforms", "android-*")), "android.jar"),
-                                           work, lambda p: xbox_texture.write_png(p, 1, 1, bytes(4)))
-    shutil.copyfile(skeleton, os.path.join(out, "skeleton.apk"))
+    from xbe_image import XbeImage
+    size, rgba = xbox_texture.title_image(XbeImage(os.path.join(GAME_DATA, "default.xbe")))
+
+    def halve(rgba, size):      # each pixel averages four, ignoring transparent ones' colour
+        out = bytearray()
+        for y in range(0, size, 2):
+            for x in range(0, size, 2):
+                px = [rgba[(y + j) * size * 4 + (x + i) * 4:(y + j) * size * 4 + (x + i) * 4 + 4] for j in (0, 1) for i in (0, 1)]
+                alpha = sum(p[3] for p in px)
+                out += bytes(sum(p[c] * p[3] for p in px) // alpha if alpha else 0 for c in range(3))
+                out.append(alpha // 4)
+        return bytes(out)
+    images = []
+    while size >= 16:
+        xbox_texture.write_png(path + ".png", size, size, rgba)
+        with open(path + ".png", "rb") as f:
+            images.append((size, f.read()))
+        rgba = halve(rgba, size)
+        size //= 2
+    os.remove(path + ".png")
+    offset = 6 + 16 * len(images)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<HHH", 0, 1, len(images)))
+        for s, png in images:
+            f.write(struct.pack("<BBBBHHII", s & 0xff, s & 0xff, 0, 0, 1, 32, len(png), offset))
+            offset += len(png)
+        for _s, png in images:
+            f.write(png)
+
+
+def windows_game(out_exe, lifted, vulkan, version):
+    """The Windows program for sharing: the game's translated program and no game files.
+    On first start it copies the player's own disc image or game folder beside itself."""
+    work = out_exe + ".work"
+    if os.path.isdir(work):
+        shutil.rmtree(work)
+    os.makedirs(work)
+    lifted = os.path.abspath(lifted)
+    runtime = os.path.join(REPO, "runtime")
+    # No folder names from this PC inside the program.
+    hide = [f"-ffile-prefix-map={p}=." for p in (REPO, REPO.replace("\\", "/"), lifted, lifted.replace("\\", "/"))]
+    base = ["clang++", "-c", "-O2", "-DNDEBUG", "-DTJE_SHARED_BUILD", "-std=gnu++17", "-I", runtime, "-I", lifted,
+            "-I", os.path.join(vulkan, "Include")] + hide
+    sources = [(os.path.join(runtime, n + ".cpp"), []) for n in RUNTIME_SOURCES]
+    sources += [(f, []) for f in sorted(glob.glob(os.path.join(runtime, "hle", "*.cpp")))]
+    sources += [(f, []) for f in sorted(glob.glob(os.path.join(runtime, "gpu", "*.cpp")))]
+    sources.append((os.path.join(lifted, "hle_libs_generated.cpp"), []))
+    sources += [(f, ["-w"]) for f in sorted(glob.glob(os.path.join(lifted, "lifted_*.cpp")))]
+    objects, jobs = [], []
+    for i, (source, extra) in enumerate(sources):
+        objects.append(os.path.join(work, f"o{i:03d}.o"))
+        jobs.append(base + extra + [source, "-o", objects[-1]])
+
+    def run(args):
+        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        return r.returncode, r.stdout
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 2) as pool:
+        for code, output in pool.map(run, jobs):
+            if code:
+                sys.exit("RELEASE STOPPED: the Windows program didn't compile:\n" + output[-3000:])
+    numbers = (version.lstrip("v").split("-")[0].split(".") + ["0"] * 4)[:4]
+    res = os.path.join(work, "res.o")
+    for n in ("tje3.rc", "tje3.manifest"):
+        shutil.copyfile(os.path.join(runtime, "win", n), os.path.join(work, n))
+    title_icon(os.path.join(work, "tje3.ico"))
+    subprocess.run(["llvm-windres", f"-DTJE_VERSION_COMMAS={','.join(numbers)}",
+                    f"-DTJE_VERSION_TEXT=\\\"{version.lstrip('v')}\\\"", "tje3.rc", "-o", res], cwd=work, check=True)
+    rsp = os.path.join(work, "link.rsp")
+    with open(rsp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join('"' + o.replace("\\", "/") + '"' for o in objects + [res]))
+    # Not stripped, with version details and no build date inside: virus scanners misjudged
+    # an earlier stripped, anonymous program. -mwindows: no console window behind the game.
+    subprocess.run(["clang++", "-static", "-mwindows", "-Wl,--no-insert-timestamp", "@" + rsp, "-o", out_exe] +
+                   ["-l" + lib for lib in SYSTEM_LIBS], check=True)
     shutil.rmtree(work)
+    print(f"{out_exe}: {os.path.getsize(out_exe) >> 20} MB")
+
+
+def add_licenses(dst, vulkan, android_sdk):
+    """Licences of what is linked into or shipped beside the program."""
+    base = os.path.dirname(os.path.dirname(shutil.which("clang++")))
+    copy(os.path.join(base, "LICENSE.TXT"), os.path.join(dst, "llvm-mingw.txt"))
+    copy(os.path.join(vulkan, "Licenses", "LICENSE.txt"), os.path.join(dst, "vulkan-sdk.txt"))
+    ndk = sorted(glob.glob(os.path.join(android_sdk, "ndk", "*")))[-1]
     third = os.path.join(ndk, "sources", "third_party", "shaderc")
     for pattern, name in ((os.path.join(third, "third_party", "glslang", "LICENSE*"), "glslang.txt"),
                           (os.path.join(third, "third_party", "spirv-tools", "LICENSE*"), "spirv-tools.txt")):
         found = glob.glob(pattern)
         if found:
-            copy(found[0], os.path.join(licenses, name))
-    with open(os.path.join(licenses, "NOTICE.txt"), "a", newline="\n") as f:
-        f.write("setup/android/shaderc: shaderc, glslang and SPIRV-Tools, built from their open-source code; "
-                "see their licence files here.\n")
+            copy(found[0], os.path.join(dst, name))
+    with open(os.path.join(dst, "NOTICE.txt"), "w", newline="\n") as f:
+        f.write("TJE3.exe is built with LLVM-MinGW and includes its runtime libraries (llvm-mingw.txt).\n"
+                "shaderc_shared.dll: Copyright The Shaderc Authors, Apache License 2.0. It includes SPIRV-Tools "
+                "(Apache License 2.0) and glslang (BSD 3-Clause and others: "
+                "https://github.com/KhronosGroup/glslang/blob/main/LICENSE.txt).\n"
+                "Vulkan headers: Copyright The Khronos Group Inc., Apache License 2.0 or MIT.\n"
+                "The text of the Apache License 2.0 is in llvm-mingw.txt and at "
+                "https://www.apache.org/licenses/LICENSE-2.0\n")
 
 
 def android_app(out_apk, lifted, sdk, shaderc, vulkan, key_path):
@@ -242,20 +234,12 @@ def android_app(out_apk, lifted, sdk, shaderc, vulkan, key_path):
     print(f"{out_apk}: {os.path.getsize(out_apk) >> 20} MB")
 
 
-def package(dst, vulkan, android_sdk, shaderc, version):
-    setup = os.path.join(dst, "setup")
-    licenses = os.path.join(dst, "licenses")
-    os.makedirs(licenses)
-    build_launcher(os.path.join(dst, "TJE3.exe"))
-    copy(os.path.join(REPO, "tools", "release", "setup.py"), os.path.join(setup, "setup.py"))
-    with open(os.path.join(setup, "version.txt"), "w", newline="\n") as f:
-        f.write(version + "\n")
+def package(dst, lifted, vulkan, android_sdk, version):
+    os.makedirs(dst)
+    windows_game(os.path.join(dst, "TJE3.exe"), lifted, vulkan, version)
+    copy(os.path.join(vulkan, "Bin", "shaderc_shared.dll"), os.path.join(dst, "shaderc_shared.dll"))
     copy(os.path.join(REPO, "tools", "release", "README_PUBLIC.md"), os.path.join(dst, "README.txt"))
-    source_tree(os.path.join(setup, "src"))
-    add_third_party(setup, vulkan, licenses)
-    add_python(os.path.join(setup, "python"), licenses)
-    add_toolchain(os.path.join(setup, "toolchain"), licenses)
-    add_android(setup, android_sdk, shaderc, licenses)
+    add_licenses(os.path.join(dst, "licenses"), vulkan, android_sdk)
 
 
 # ---------------------------------------------------------------- the audit
@@ -269,8 +253,7 @@ def walk(top):
 
 def is_third_party(path):
     p = path.replace("\\", "/")
-    return any(s in p for s in ("/setup/python/", "/setup/toolchain/", "/setup/src/third_party/", "/licenses/",
-                                "/setup/shaderc_shared.dll", "/setup/android/shaderc/"))
+    return any(s in p for s in ("/licenses/", "/shaderc_shared.dll"))
 
 
 def private_names():
@@ -325,7 +308,9 @@ def copied_run(data, windows):
     return False
 
 
-def audit(tops):
+def audit(tops, program):
+    """program: the Windows program. It holds the game's program by design, translated, so
+    it is not checked for that; it must still hold none of the game's files and no private names."""
     everywhere, own_names = private_names()
     samples = game_samples()
     windows = xbe_windows()
@@ -345,7 +330,7 @@ def audit(tops):
                     problems.append(f"private name found in {path}")
             if any(s in data for s in samples):
                 problems.append(f"game data found in {path}")
-            if not third and copied_run(data, windows):
+            if not third and path != program and copied_run(data, windows):
                 problems.append(f"game code bytes found in {path}")
     print(f"audit: {files} files, {bytes_total >> 20} MB, {len(samples)} game samples, {len(windows)} code windows")
     return problems
@@ -363,9 +348,9 @@ def main():
     a.add_argument("--vulkan", required=True)
     a.add_argument("--android-sdk", required=True)
     a.add_argument("--shaderc", required=True, help="folder of shaderc .a files built for arm64-v8a")
-    a.add_argument("--version", default="v1.1.3")
+    a.add_argument("--version", default="v2.0.0")
     a.add_argument("--no-zip", action="store_true")
-    a.add_argument("--android-lifted", help="folder of the game's translated C++ (build/recomp_all): also builds the Android app")
+    a.add_argument("--lifted", "--android-lifted", required=True, help="folder of the game's translated C++ (build/recomp_all)")
     a.add_argument("--android-key", default=os.path.join(REPO, "userdata", "release_signing_key.json"))
     args = a.parse_args()
     out = os.path.abspath(args.out)
@@ -373,8 +358,8 @@ def main():
         shutil.rmtree(out)
     repo, pkg = os.path.join(out, "repo"), os.path.join(out, "package")
     public_repo(repo)
-    package(pkg, args.vulkan, args.android_sdk, args.shaderc, args.version)
-    problems = audit([repo, pkg])
+    package(pkg, args.lifted, args.vulkan, args.android_sdk, args.version)
+    problems = audit([repo, pkg], os.path.join(pkg, "TJE3.exe"))
     if problems:
         print("\n".join(problems[:50]))
         sys.exit(f"RELEASE STOPPED: {len(problems)} problem(s)")
@@ -383,9 +368,8 @@ def main():
         path = os.path.join(out, f"TJE3-Recomp-Windows-x64-{args.version}.zip")
         make_zip(pkg, path)
         print(f"{path}: {os.path.getsize(path) >> 20} MB")
-    if args.android_lifted:
-        android_app(os.path.join(out, f"TJE3-Recomp-Android-arm64-{args.version}.apk"), args.android_lifted,
-                    args.android_sdk, args.shaderc, args.vulkan, args.android_key)
+    android_app(os.path.join(out, f"TJE3-Recomp-Android-arm64-{args.version}.apk"), args.lifted,
+                args.android_sdk, args.shaderc, args.vulkan, args.android_key)
 
 
 if __name__ == "__main__":

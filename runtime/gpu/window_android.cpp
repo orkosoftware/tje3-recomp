@@ -279,6 +279,52 @@ static void drop_missing_pads() {
     env->DeleteLocalRef(cls);
 }
 
+// Android has one strength per vibrator, so the stronger motor decides. A controller's own
+// vibrator is used when it has one; player one otherwise gets the device's.
+void window_rumble(int port, uint16_t left, uint16_t right) {
+    if (!g_activity) return;
+    const int strength = std::max(left, right) >> 8;       // 0..255
+    JavaVM* vm = g_activity->vm;
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK && vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+    if (env->PushLocalFrame(24) != 0) return;
+    jclass vc = env->FindClass("android/os/Vibrator");
+    jmethodID has = env->GetMethodID(vc, "hasVibrator", "()Z");
+    jobject vib = nullptr;
+    const int32_t id = g_pads[port & 3].device;
+    if (id != kNoDevice) {
+        jclass dc = env->FindClass("android/view/InputDevice");
+        jobject dev = env->CallStaticObjectMethod(dc, env->GetStaticMethodID(dc, "getDevice", "(I)Landroid/view/InputDevice;"), id);
+        jobject v = dev ? env->CallObjectMethod(dev, env->GetMethodID(dc, "getVibrator", "()Landroid/os/Vibrator;")) : nullptr;
+        if (v && !env->ExceptionCheck() && env->CallBooleanMethod(v, has)) vib = v;
+    }
+    if (!vib && port == 0 && !env->ExceptionCheck()) {
+        jclass ac = env->GetObjectClass(g_activity->clazz);
+        jobject v = env->CallObjectMethod(g_activity->clazz, env->GetMethodID(ac, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"),
+                                          env->NewStringUTF("vibrator"));
+        if (v && !env->ExceptionCheck() && env->CallBooleanMethod(v, has)) vib = v;
+    }
+    static bool told[4];
+    if (!told[port & 3]) {
+        told[port & 3] = true;
+        hle_log("[input] player %d: %s", port + 1, vib ? "has a vibrator" : "no vibrator");
+    }
+    if (vib && !env->ExceptionCheck()) {
+        if (!strength) {
+            env->CallVoidMethod(vib, env->GetMethodID(vc, "cancel", "()V"));
+        } else {
+            // Runs until the game changes it, or for ten seconds at most.
+            jclass ec = env->FindClass("android/os/VibrationEffect");
+            jobject effect = env->CallStaticObjectMethod(ec, env->GetStaticMethodID(ec, "createOneShot", "(JI)Landroid/os/VibrationEffect;"),
+                                                         (jlong)10000, (jint)strength);
+            if (effect && !env->ExceptionCheck())
+                env->CallVoidMethod(vib, env->GetMethodID(vc, "vibrate", "(Landroid/os/VibrationEffect;)V"), effect);
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+}
+
 uint32_t window_ports() {
     drop_missing_pads();
     uint32_t mask = 1;
@@ -314,7 +360,7 @@ void window_wait_foreground() {
     g_cv.wait(lk, [] { return g_resumed && g_window; });
 }
 
-// An APK built by setup carries the game's files. They are unpacked once into
+// An APK built with tools/android/build_apk.py carries the game's files. They are unpacked once into
 // the app's own folder, where the kernel layer reads them like any other files.
 bool android_unpack_game_files() {
     AAsset* list = AAssetManager_open(g_assets, "game_files.txt", AASSET_MODE_BUFFER);

@@ -4,6 +4,7 @@
 // The loader writes a fake address into each kernel thunk slot: functions get
 // an address in kKernelThunks that dispatches here, data exports get guest
 // memory initialised here.
+#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <cstdarg>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <vector>
 
 #include "kobj.h"
 
@@ -55,6 +57,24 @@ void kernel_set_dlc(const std::string& dir) {
     if (packs) fs::create_directories(g_user_root + "/E/TDATA/5345000f/$C", ec);
     hle_log("[dlc] %d pack%s in %s", packs, packs == 1 ? "" : "s", dir.c_str());
 }
+// How many of the game's five downloadable content packs are in the folder.
+int kernel_dlc_installed() {
+    int packs = 0;
+    std::error_code ec;
+    for (uint32_t offer : {1u, 2u, 3u, 0x10u, 0x20u}) {
+        char name[20];
+        std::snprintf(name, sizeof name, "5345000F%08X", offer);
+        const fs::path dir = fs::path(g_dlc_root) / name;
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            std::string n = e.path().filename().string();
+            for (char& ch : n) ch = (char)std::tolower((unsigned char)ch);
+            if (n == "contentmeta.xbx") { packs++; break; }
+        }
+    }
+    if (packs) fs::create_directories(g_user_root + "/E/TDATA/5345000f/$C", ec);     // see kernel_set_dlc
+    return packs;
+}
+const std::string& kernel_dlc_root() { return g_dlc_root; }
 static void stamp_content_header(uint8_t* header);
 static bool is_read_only(const std::string& p) {
     return p.rfind(g_data_root, 0) == 0 || (!g_dlc_root.empty() && p.rfind(g_dlc_root, 0) == 0);
@@ -192,6 +212,90 @@ static bool is_save_path(const std::string& path) {
     return path.find("/UDATA/") != std::string::npos || path.find("/TDATA/") != std::string::npos;
 }
 
+// Bucks above 99 (hle/gameplay.cpp) do not fit in the game's save, so they ride in a small file
+// beside its "SavedGame": written when the game writes that file and read when it reads it,
+// wherever the file is (the game builds a save in Z: and copies it to and from the slot).
+void bucks_over_get(int v[4]);
+void bucks_over_set(const int v[4]);
+static const char kSaveExtra[] = "SavedGame.tje3";
+
+static bool is_saved_game(const std::string& path) {
+    return lower(fs::path(path).filename().string()) == "savedgame";
+}
+static std::string save_extra_path(const std::string& saved_game) {
+    return (fs::path(saved_game).parent_path() / kSaveExtra).string();
+}
+static void read_save_extra(const std::string& path, int v[4]) {
+    std::memset(v, 0, 4 * sizeof(int));
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        if (std::fscanf(f, "bucks_over_99 %d %d %d %d", &v[0], &v[1], &v[2], &v[3]) != 4) std::memset(v, 0, 4 * sizeof(int));
+        std::fclose(f);
+    }
+}
+// Called as the game reads or writes the start of a SavedGame file. The game looks into a slot's
+// file before the player has confirmed loading it, so only the working copy in Z: (what it
+// loads from) changes the amounts in play; and a write that repeats the file last read is a
+// copy, which takes that file's amounts rather than the ones in play.
+static void save_extra(const std::string& saved_game, bool write, const uint8_t* data, size_t n) {
+    static std::string last_read;
+    const std::string path = save_extra_path(saved_game);
+    int v[4] = {};
+    if (!write) {
+        last_read = saved_game;
+        if (saved_game.find("TEMP_SAVE") == std::string::npos) return;
+        read_save_extra(path, v);
+        bucks_over_set(v);
+    } else {
+        bool copy = false;
+        if (!last_read.empty() && last_read != saved_game) {
+            std::vector<uint8_t> from(n);
+            if (FILE* f = std::fopen(last_read.c_str(), "rb")) {
+                copy = std::fread(from.data(), 1, n, f) == n && !std::memcmp(from.data(), data, n);
+                std::fclose(f);
+            }
+        }
+        if (copy) read_save_extra(save_extra_path(last_read), v);
+        else bucks_over_get(v);
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fprintf(f, "bucks_over_99 %d %d %d %d\n", v[0], v[1], v[2], v[3]);
+            std::fclose(f);
+        }
+    }
+    hle_log("[file] bucks above 99 %s %s: %d %d %d %d", write ? "written to" : "read from", path.c_str(), v[0], v[1], v[2], v[3]);
+}
+
+// A saved game's file is not thrown away when the game deletes it (saving again replaces the
+// older save; so does deleting one from the list): it is moved to <user dir>/save_backups/<its
+// folder>, and the five most recent such folders are kept. Putting a folder back beside the
+// other saves restores it. False if the file is not part of a saved game or could not be moved.
+static bool keep_deleted_save(const std::string& path) {
+    static const std::string kSaves = "/e/udata/5345000f/";
+    const std::string l = lower(path);
+    const size_t at = l.find(kSaves, g_user_root.size());
+    if (l.compare(0, g_user_root.size(), lower(g_user_root)) || at != g_user_root.size()) return false;
+    const std::string rest = path.substr(at + kSaves.size());           // <save>/<file...>
+    const size_t slash = rest.find('/');
+    std::error_code ec;
+    if (slash == std::string::npos || !fs::is_regular_file(path, ec)) return false;
+    const fs::path all = fs::path(g_user_root) / "save_backups", dst = all / rest;
+    const bool fresh = !fs::exists(all / rest.substr(0, slash), ec);
+    // Starting a new game makes and removes a save folder with no game in it: not worth keeping.
+    if (fresh && !fs::exists(match_case(path.substr(0, at + kSaves.size() + slash), "PROGRESSIVE/SavedGame"), ec)) return false;
+    fs::create_directories(dst.parent_path(), ec);
+    fs::remove(dst, ec);
+    fs::rename(path, dst, ec);
+    if (ec) return false;
+    if (fresh) {                                                        // a new backup: drop the oldest beyond five
+        std::vector<std::pair<fs::file_time_type, fs::path>> kept;
+        for (auto& e : fs::directory_iterator(all, ec))
+            if (e.is_directory(ec)) kept.push_back({e.path() == all / rest.substr(0, slash) ? fs::file_time_type::max() : fs::last_write_time(e.path(), ec), e.path()});
+        std::sort(kept.begin(), kept.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        for (size_t i = 5; i < kept.size(); i++) fs::remove_all(kept[i].second, ec);
+        hle_log("[file] saved game %s kept in %s", rest.substr(0, slash).c_str(), all.string().c_str());
+    }
+    return true;
+}
+
 static uint32_t open_file(uint32_t handle_out, uint32_t objattr, uint32_t iosb_p, uint32_t access,
                           uint32_t disposition, uint32_t options) {
     std::string guest = object_name(objattr);
@@ -325,6 +429,7 @@ static uint32_t rw_file(Cpu* c, bool write) {
         size_t k = std::min<size_t>(n, o->read_overlay.size() - (size_t)o->pos);
         std::memcpy(gptr(buf), o->read_overlay.data() + o->pos, k);
     }
+    if (o->pos == 0 && n && is_saved_game(o->host_path)) save_extra(o->host_path, write, (const uint8_t*)gptr(buf), n);
     o->pos += n;
     uint32_t st = (!write && n == 0 && len > 0) ? STATUS_END_OF_FILE : STATUS_SUCCESS;
     iosb(iosb_p, st, (uint32_t)n);
@@ -383,7 +488,12 @@ static void NtSetInformationFile(Cpu* c) {
     case 13:                                                                 // disposition (delete)
         if (R8(info) && !is_read_only(o->host_path)) {
             if (o->fp) { std::fclose(o->fp); o->fp = nullptr; }
-            fs::remove(o->host_path, ec);
+            if (is_saved_game(o->host_path)) {
+                const std::string extra = (fs::path(o->host_path).parent_path() / kSaveExtra).generic_string();
+                std::error_code ec2;
+                if (!keep_deleted_save(extra)) fs::remove(extra, ec2);
+            }
+            if (!keep_deleted_save(o->host_path)) fs::remove(o->host_path, ec);
             if (log_enabled("file") || is_save_path(o->host_path))
                 hle_log("[file] delete %s%s%s", o->host_path.c_str(), ec ? ": " : "", ec ? ec.message().c_str() : "");
         }
@@ -444,6 +554,7 @@ static void NtQueryDirectoryFile(Cpu* c) {
         std::error_code ec;
         for (auto& e : fs::directory_iterator(o->host_path, ec)) {
             std::string n = e.path().filename().string();
+            if (n == kSaveExtra) continue;          // ours, not the game's
             if (wildcard(m.c_str(), n.c_str())) o->dir_entries.push_back(n);
         }
         if (log_enabled("file") || is_save_path(o->host_path))

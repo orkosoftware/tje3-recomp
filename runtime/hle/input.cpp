@@ -9,7 +9,7 @@
 // Esc = BACK, Z/Space = A, X = B, A = X, S = Y, Q/W = triggers, C/V = white/black.
 // Each PC controller (XInput) maps onto the Xbox pad: sticks,
 // d-pad, A/B/X/Y, triggers; LB = WHITE, RB = BLACK; Start, Back, stick clicks.
-// Options in tje3.ini can invert the camera's horizontal turn and look-mode pitch.
+// Options in the Settings menu can invert the camera's horizontal turn and look-mode pitch.
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +26,8 @@
 #endif
 
 namespace tje {
+
+void gameplay_frame(Cpu* c);          // hle/gameplay.cpp
 
 namespace {
 
@@ -71,13 +73,25 @@ struct XPad { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; };
 struct XState { DWORD packet; XPad pad; };
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XState*);
 
-XInputGetStateFn xinput_get() {
-    static XInputGetStateFn get = [] {
-        HMODULE m = LoadLibraryA("xinput1_4.dll");
-        if (!m) m = LoadLibraryA("xinput9_1_0.dll");
-        return m ? (XInputGetStateFn)GetProcAddress(m, "XInputGetState") : nullptr;
+HMODULE xinput_module() {
+    static HMODULE m = [] {
+        HMODULE x = LoadLibraryA("xinput1_4.dll");
+        return x ? x : LoadLibraryA("xinput9_1_0.dll");
     }();
+    return m;
+}
+
+XInputGetStateFn xinput_get() {
+    static XInputGetStateFn get = xinput_module() ? (XInputGetStateFn)GetProcAddress(xinput_module(), "XInputGetState") : nullptr;
     return get;
+}
+
+struct XVibration { WORD left, right; };
+using XInputSetStateFn = DWORD(WINAPI*)(DWORD, XVibration*);
+
+XInputSetStateFn xinput_set() {
+    static XInputSetStateFn set = xinput_module() ? (XInputSetStateFn)GetProcAddress(xinput_module(), "XInputSetState") : nullptr;
+    return set;
 }
 
 // Each PC controller keeps the Xbox port it was given until it is unplugged; a new
@@ -150,11 +164,28 @@ void apply_host_pad(uint32_t gamepad, int port) {
     W16(gamepad + 14, (uint16_t)p.rx);
     W16(gamepad + 16, (uint16_t)p.ry);
 }
+
+// The two motors of the controller in that port, 0..65535 each.
+void host_rumble(int port, uint16_t left, uint16_t right) {
+    std::lock_guard<std::mutex> lk(g_pads_m);
+    if (g_slot[port] < 0 || !xinput_set()) return;
+    XVibration v{left, right};
+    const DWORD r = xinput_set()((DWORD)g_slot[port], &v);
+    static bool said[4];
+    if (!said[port] && (left || right)) {
+        said[port] = true;
+        hle_log("[input] player %d vibration: %s (%lu)", port + 1, r == 0 ? "the controller took it" : "the controller refused it", (unsigned long)r);
+    }
+}
 #elif defined(__ANDROID__)
 uint32_t host_ports() { return gpu::window_ports(); }
+void host_rumble(int port, uint16_t left, uint16_t right) { gpu::window_rumble(port, left, right); }
 #else
 uint32_t host_ports() { return 0; }
+void host_rumble(int, uint16_t, uint16_t) {}
 #endif
+
+uint16_t g_rumble[4][2];            // what each port's motors were last set to
 
 // Ports the game sees a gamepad in. Port 0 always has one (keyboard, or the handheld's
 // own controls); TJE_PADS=n pretends n are plugged in, for tests.
@@ -258,14 +289,34 @@ void hle_001ac802(Cpu* c) {                                       // XInputGetSt
     if (port >= 4 || !(ports_now() >> port & 1)) { RET(c, 1167, 2); return; }   // ERROR_DEVICE_NOT_CONNECTED
     W32(st, ++g_packet);
     input_poll(st + 4, (int)port);
+    if (port == 0) gameplay_frame(c);
     if (log_enabled("input") && (R16(st + 4) || R8(st + 6) || R8(st + 7)))
         hle_log("[input] player %u buttons %04x a=%u b=%u", port + 1, R16(st + 4), R8(st + 6), R8(st + 7));
     RET(c, 0, 2);
 }
 void hle_001ac86e(Cpu* c) {                                       // XInputSetState(h, pFeedback)
-    uint32_t fb = A(c, 1);
+    // XINPUT_FEEDBACK: a 66-byte header, then the left and right motor speeds.
+    uint32_t fb = A(c, 1), port = A(c, 0) - kGamepadHandle;
     if (fb) W32(fb, 0);                                           // header.dwStatus = ERROR_SUCCESS
+    if (fb && port < 4) {
+        const uint16_t left = R16(fb + 0x42), right = R16(fb + 0x44);
+        if (left != g_rumble[port][0] || right != g_rumble[port][1]) {
+            g_rumble[port][0] = left;
+            g_rumble[port][1] = right;
+            if (log_enabled("input")) hle_log("[input] player %u rumble %u %u", port + 1, left, right);
+            host_rumble((int)port, left, right);
+        }
+    }
     RET(c, 0, 2);
+}
+
+// Motors off, for when the game closes: some controllers keep the last speed they were given.
+void input_stop_rumble() {
+    for (int port = 0; port < 4; port++)
+        if (g_rumble[port][0] || g_rumble[port][1]) {
+            g_rumble[port][0] = g_rumble[port][1] = 0;
+            host_rumble(port, 0, 0);
+        }
 }
 
 }  // namespace tje
