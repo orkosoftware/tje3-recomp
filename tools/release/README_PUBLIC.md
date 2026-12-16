@@ -10,6 +10,8 @@ until you give them your own copy. This repository holds the tools and the runti
 This project isn't affiliated with or endorsed by the game's developers, publishers or rights holders, or by
 Microsoft. It was written with AI assistance (Claude).
 
+**Questions, bug reports and news:** join the Discord at https://discord.gg/2yk88JfcT9
+
 ## What you need
 
 - Windows 10 or 11, 64-bit, with a graphics driver that supports Vulkan
