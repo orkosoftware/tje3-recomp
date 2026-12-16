@@ -446,6 +446,15 @@ void barrier(VkCommandBuffer cb, VkImage image, VkImageAspectFlags aspect, uint3
     vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
+// Between two transfer writes to one image (a clear, then a copy onto it): makes the first finish
+// before the second starts. Without it the order is only what the driver happens to do; AMD's lets
+// the clear land late, as black blocks over the picture.
+void settle_writes(VkCommandBuffer cb, VkImage image) {
+    barrier(cb, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+}
+
 // Run a one-off command buffer synchronously (setup only).
 template <class F>
 void one_shot(F fn) {
@@ -469,6 +478,8 @@ void one_shot(F fn) {
 }
 
 // ---------------------------------------------------------------- setup
+
+void drop_screen_targets();
 
 bool create_swapchain() {
     VkSurfaceCapabilitiesKHR caps;
@@ -527,6 +538,7 @@ bool create_swapchain() {
     VKCHECK(vkCreateSwapchainKHR(g_dev, &ci, nullptr, &sc));
     if (g_swapchain) vkDestroySwapchainKHR(g_dev, g_swapchain, nullptr);
     for (VkSemaphore s : g_sc_done) vkDestroySemaphore(g_dev, s, nullptr);
+    drop_screen_targets();
     g_swapchain = sc;
     g_sc_format = sf.format;
     g_sc_extent = ext;
@@ -1409,6 +1421,7 @@ void android_show_progress(float fraction) {
         VkClearColorValue black{};
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        settle_writes(cb, target);
         auto copy = [&](VkDeviceSize offset, int32_t left, uint32_t width) {
             if (!width) return;
             VkBufferImageCopy r{};
@@ -1908,6 +1921,213 @@ void update_video() {
     if (last.set) set_render_target(last.color, last.cw, last.ch, last.depth, last.dw, last.dh, false);
 }
 
+namespace {
+// --- putting the picture on the window -----------------------------------------------------------
+// The finished picture is drawn onto the window's image as a textured triangle, the way nearly every
+// game does it and so the way every driver is exercised hardest. (It used to be copied there with
+// vkCmdBlitImage, which is allowed but uncommon; that path stays as a fallback, and TJE_PRESENT_COPY=1
+// chooses it.)
+VkRenderPass g_screen_rp = VK_NULL_HANDLE;
+VkFormat g_screen_rp_format = VK_FORMAT_UNDEFINED;
+VkPipeline g_screen_pipe = VK_NULL_HANDLE;
+VkPipelineLayout g_screen_pl = VK_NULL_HANDLE;
+VkDescriptorSetLayout g_screen_dsl = VK_NULL_HANDLE;
+VkDescriptorPool g_screen_pool = VK_NULL_HANDLE;
+VkDescriptorSet g_screen_set[kFrames]{};
+VkSampler g_screen_sampler[2]{};                 // sharp, smooth
+std::vector<VkImageView> g_sc_views;
+std::vector<VkFramebuffer> g_sc_fbs;
+bool g_screen_failed = false;
+
+void drop_screen_targets() {
+    if (g_sc_views.empty() && g_sc_fbs.empty()) return;
+    vkDeviceWaitIdle(g_dev);
+    for (VkFramebuffer f : g_sc_fbs) vkDestroyFramebuffer(g_dev, f, nullptr);
+    for (VkImageView v : g_sc_views) vkDestroyImageView(g_dev, v, nullptr);
+    g_sc_fbs.clear();
+    g_sc_views.clear();
+}
+
+bool create_screen_path() {
+    if (g_screen_rp && g_screen_rp_format != g_sc_format) {      // the window changed its pixel format
+        vkDeviceWaitIdle(g_dev);
+        drop_screen_targets();
+        vkDestroyPipeline(g_dev, g_screen_pipe, nullptr);
+        vkDestroyRenderPass(g_dev, g_screen_rp, nullptr);
+        g_screen_pipe = VK_NULL_HANDLE;
+        g_screen_rp = VK_NULL_HANDLE;
+    }
+    if (!g_screen_dsl) {
+        VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = 1;
+        li.pBindings = &b;
+        VKCHECK(vkCreateDescriptorSetLayout(g_dev, &li, nullptr, &g_screen_dsl));
+        VkPushConstantRange pc{VK_SHADER_STAGE_VERTEX_BIT, 0, 16};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &g_screen_dsl;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pc;
+        VKCHECK(vkCreatePipelineLayout(g_dev, &pl, nullptr, &g_screen_pl));
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFrames};
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = kFrames;
+        pi.poolSizeCount = 1;
+        pi.pPoolSizes = &ps;
+        VKCHECK(vkCreateDescriptorPool(g_dev, &pi, nullptr, &g_screen_pool));
+        for (VkDescriptorSet& set : g_screen_set) {
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = g_screen_pool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &g_screen_dsl;
+            VKCHECK(vkAllocateDescriptorSets(g_dev, &ai, &set));
+        }
+        for (int i = 0; i < 2; i++) {
+            VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            si.magFilter = si.minFilter = i ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            VKCHECK(vkCreateSampler(g_dev, &si, nullptr, &g_screen_sampler[i]));
+        }
+    }
+    if (!g_screen_rp) {
+        VkAttachmentDescription att{};
+        att.format = g_sc_format;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;                 // black around the picture
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkSubpassDependency dep{};                                // wait for the window's image to be ours
+        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep.dstSubpass = 0;
+        dep.srcStageMask = dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.srcAccessMask = 0;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rp.attachmentCount = 1;
+        rp.pAttachments = &att;
+        rp.subpassCount = 1;
+        rp.pSubpasses = &sub;
+        rp.dependencyCount = 1;
+        rp.pDependencies = &dep;
+        VKCHECK(vkCreateRenderPass(g_dev, &rp, nullptr, &g_screen_rp));
+        g_screen_rp_format = g_sc_format;
+    }
+    if (!g_screen_pipe) {
+        // One triangle that covers the viewport; uv.xy and uv.zw are the picture's corners.
+        VkShaderModule vs = compile(
+            "#version 450\n"
+            "layout(push_constant) uniform P { vec4 uv; } p;\n"
+            "layout(location = 0) out vec2 t;\n"
+            "void main() {\n"
+            "    vec2 c = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));\n"
+            "    t = mix(p.uv.xy, p.uv.zw, c);\n"
+            "    gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);\n"
+            "}\n",
+            true);
+        VkShaderModule fs = compile(
+            "#version 450\n"
+            "layout(set = 0, binding = 0) uniform sampler2D s;\n"
+            "layout(location = 0) in vec2 t;\n"
+            "layout(location = 0) out vec4 o;\n"
+            "void main() { o = vec4(texture(s, t).rgb, 1.0); }\n",
+            false);
+        if (!vs || !fs) return false;
+        VkPipelineShaderStageCreateInfo st[2]{};
+        st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        st[0].module = vs;
+        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        st[1].module = fs;
+        st[0].pName = st[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rz{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rz.polygonMode = VK_POLYGON_MODE_FILL;
+        rz.cullMode = VK_CULL_MODE_NONE;
+        rz.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xf;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1;
+        cb.pAttachments = &ba;
+        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        ds.dynamicStateCount = 2;
+        ds.pDynamicStates = dyn;
+        VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gp.stageCount = 2;
+        gp.pStages = st;
+        gp.pVertexInputState = &vi;
+        gp.pInputAssemblyState = &ia;
+        gp.pViewportState = &vp;
+        gp.pRasterizationState = &rz;
+        gp.pMultisampleState = &ms;
+        gp.pColorBlendState = &cb;
+        gp.pDynamicState = &ds;
+        gp.layout = g_screen_pl;
+        gp.renderPass = g_screen_rp;
+        VKCHECK(vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, nullptr, &g_screen_pipe));
+    }
+    if (g_sc_fbs.size() != g_sc_images.size()) {
+        drop_screen_targets();
+        for (VkImage img : g_sc_images) {
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = img;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = g_sc_format;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageView v = VK_NULL_HANDLE;
+            VKCHECK(vkCreateImageView(g_dev, &vi, nullptr, &v));
+            g_sc_views.push_back(v);
+            VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fb.renderPass = g_screen_rp;
+            fb.attachmentCount = 1;
+            fb.pAttachments = &v;
+            fb.width = g_sc_extent.width;
+            fb.height = g_sc_extent.height;
+            fb.layers = 1;
+            VkFramebuffer f = VK_NULL_HANDLE;
+            VKCHECK(vkCreateFramebuffer(g_dev, &fb, nullptr, &f));
+            g_sc_fbs.push_back(f);
+        }
+    }
+    return true;
+}
+
+// Whether this frame's picture is drawn onto the window (true) or copied there (false).
+bool screen_path_ready() {
+#ifdef __ANDROID__
+    return false;      // the copy is proven on Android's drivers; the fault this answers is on Windows
+#endif
+    static const bool copy = std::getenv("TJE_PRESENT_COPY") != nullptr;
+    if (copy || g_screen_failed) return false;
+    if (!create_screen_path()) {
+        g_screen_failed = true;
+        hle_log("[gpu] cannot draw the picture onto the window; copying it there instead");
+        return false;
+    }
+    static bool said = false;
+    if (!said) { said = true; hle_log("[gpu] the picture is drawn onto the window"); }
+    return true;
+}
+
+}  // namespace
+
 void present() {
     if (!g_active) return;
     std::lock_guard<std::recursive_mutex> lk(g_mu);
@@ -1917,7 +2137,6 @@ void present() {
     Frame& f = g_frames[g_fi];
     VkCommandBuffer cb = f.cmd;
     Surface* back = g_back;
-    if (back) layout_to(cb, back, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
     if (window_take_resized()) g_sc_dirty = true;
     if (g_sc_dirty && g_surface) {
@@ -1937,6 +2156,8 @@ void present() {
     static uint32_t frame_no = 0;
     bool stats = back && g_stats_every && ++frame_no % g_stats_every == 0 &&
                  (VkDeviceSize)back->img.w * back->img.h * 4 <= g_readback.size;
+    const bool drawn = image != UINT32_MAX && screen_path_ready();
+    if (back && (stats || !drawn)) layout_to(cb, back, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (stats) {
         VkBufferImageCopy r{};
         r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1945,11 +2166,14 @@ void present() {
     }
     if (image != UINT32_MAX) {
         VkImage sc = g_sc_images[image];
-        barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkClearColorValue black{};
-        VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cb, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
+        if (!drawn) {
+            barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkClearColorValue black{};
+            VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(cb, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
+            settle_writes(cb, sc);
+        }
         // Centred, in the shape the display mode asks for.
         uint32_t W = g_sc_extent.width, H = g_sc_extent.height;
         uint32_t w = W, h = H;
@@ -1970,7 +2194,39 @@ void present() {
             if (w > W) { w = W; h = (uint32_t)(W / shape + 0.5); }
         }
         int32_t x0 = ((int32_t)W - (int32_t)w) / 2, y0 = ((int32_t)H - (int32_t)h) / 2;
-        if (back) {
+        if (drawn) {
+            if (back) {
+                layout_to(cb, back, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                VkDescriptorImageInfo ii{g_screen_sampler[smooth ? 1 : 0], back->img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                wr.dstSet = g_screen_set[g_fi];
+                wr.descriptorCount = 1;
+                wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                wr.pImageInfo = &ii;
+                vkUpdateDescriptorSets(g_dev, 1, &wr, 0, nullptr);
+            }
+            VkClearValue black{};
+            VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            rb.renderPass = g_screen_rp;
+            rb.framebuffer = g_sc_fbs[image];
+            rb.renderArea = {{0, 0}, {W, H}};
+            rb.clearValueCount = 1;
+            rb.pClearValues = &black;
+            vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+            if (back && w && h) {
+                VkViewport vp{(float)x0, (float)y0, (float)w, (float)h, 0.0f, 1.0f};
+                vkCmdSetViewport(cb, 0, 1, &vp);
+                VkRect2D clip{{std::max(x0, 0), std::max(y0, 0)}, {std::min(w, W), std::min(h, H)}};
+                vkCmdSetScissor(cb, 0, 1, &clip);
+                const float u0 = (float)side / (float)back->img.w;
+                const float uv[4] = {u0, 0.0f, 1.0f - u0, 1.0f};
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_screen_pipe);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_screen_pl, 0, 1, &g_screen_set[g_fi], 0, nullptr);
+                vkCmdPushConstants(cb, g_screen_pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, uv);
+                vkCmdDraw(cb, 3, 1, 0, 0);
+            }
+            vkCmdEndRenderPass(cb);
+        } else if (back) {
             VkImageBlit blit{};
             blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             blit.srcOffsets[0] = {side, 0, 0};
@@ -1981,9 +2237,10 @@ void present() {
             vkCmdBlitImage(cb, back->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                            &blit, smooth ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
         }
-        barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        if (!drawn)
+            barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }
     vkEndCommandBuffer(cb);
     VkCommandBuffer cbs[2];
@@ -1993,7 +2250,7 @@ void present() {
         cbs[ncb++] = f.upload;
     }
     cbs[ncb++] = cb;
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkPipelineStageFlags wait_stage = drawn ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = ncb;
     si.pCommandBuffers = cbs;

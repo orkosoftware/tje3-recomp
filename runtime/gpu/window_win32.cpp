@@ -154,8 +154,11 @@ bool window_create(int width, int height, bool fullscreen, const char* title, Na
         if (h) {
             if (small_icon) SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)small_icon);
             if (fullscreen) set_fullscreen(h, true);
-            ShowWindow(h, SW_SHOW);
-            SetForegroundWindow(h);
+            // TJE_WINDOW_HIDDEN: for tests of the graphics path that must not put a window on screen.
+            if (!GetEnvironmentVariableA("TJE_WINDOW_HIDDEN", nullptr, 0)) {
+                ShowWindow(h, SW_SHOW);
+                SetForegroundWindow(h);
+            }
             log_mode(h);
         }
         {
