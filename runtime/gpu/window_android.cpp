@@ -28,7 +28,14 @@
 
 #include "window.h"
 
+// The game: one of several in the app (multi/all_languages.cpp starts the one that fits), or the only one.
+#ifdef TJE_ENTRY
+int TJE_ENTRY(int argc, char** argv);
+#define TJE_GAME_MAIN TJE_ENTRY
+#else
 int tje_main(int argc, char** argv);
+#define TJE_GAME_MAIN tje_main
+#endif
 
 namespace tje {
 void hle_log(const char* fmt, ...);
@@ -449,7 +456,7 @@ void android_start(android_app* app) {
     pthread_create(&game, &attr, [](void*) -> void* {
         char name[] = "tje3";
         char* argv[] = {name, nullptr};
-        _exit(tje_main(1, argv));
+        _exit(TJE_GAME_MAIN(1, argv));
     }, nullptr);
     pthread_attr_destroy(&attr);
     for (;;) {
@@ -460,16 +467,23 @@ void android_start(android_app* app) {
     }
 }
 
+// After the standard start of the activity: the screen stays on and the system bars are hidden.
+void android_activity_created(ANativeActivity* activity) {
+    g_glue_focus = activity->callbacks->onWindowFocusChanged;
+    activity->callbacks->onWindowFocusChanged = on_focus;
+    ANativeActivity_setWindowFlags(activity, AWINDOW_FLAG_KEEP_SCREEN_ON, 0);
+    go_immersive(activity);
+}
+
 }  // namespace tje::gpu
 
+#ifndef TJE_ENTRY
 void android_main(android_app* app) { tje::gpu::android_start(app); }
 
-// The entry the manifest names: the standard one, plus hiding the system bars.
+// The entry the manifest names.
 extern "C" JNIEXPORT void tje_activity_create(ANativeActivity* activity, void* saved, size_t size) {
     ANativeActivity_onCreate(activity, saved, size);
-    tje::gpu::g_glue_focus = activity->callbacks->onWindowFocusChanged;
-    activity->callbacks->onWindowFocusChanged = tje::gpu::on_focus;
-    ANativeActivity_setWindowFlags(activity, AWINDOW_FLAG_KEEP_SCREEN_ON, 0);
-    tje::gpu::go_immersive(activity);
+    tje::gpu::android_activity_created(activity);
 }
+#endif
 #endif

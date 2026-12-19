@@ -19,11 +19,16 @@ HLE_LABELS = {"D3D8", "DSOUND", "XPP"}
 LIFT_ANYWAY = {"0016b490", "0016b3a0"}
 
 
-def generate(xbe, out, lift=True, log=None):
-    """Steps 1 and 2: write the lifted C++ and the HLE stubs into out (tool output to log, if given)."""
+def generate(xbe, out, lift=True, log=None, function_map=None, hle_dir=None, lift_anyway=LIFT_ANYWAY):
+    """Steps 1 and 2: write the lifted C++ and the HLE stubs into out (tool output to log, if given).
+    function_map and hle_dir: another build of the game and the runtime translated for it (port_build.py)."""
     os.makedirs(out, exist_ok=True)
     lift_list, externs = [], []
-    for line in open(os.path.join(ROOT, "analysis", "function_map.tsv"), encoding="utf-8").read().splitlines()[1:]:
+    env = dict(os.environ)
+    if function_map:
+        env["TJE_FUNCTION_MAP"] = function_map
+    LIFT_ANYWAY = lift_anyway
+    for line in open(function_map or os.path.join(ROOT, "analysis", "function_map.tsv"), encoding="utf-8").read().splitlines()[1:]:
         addr, _size, sec, label, evidence = line.split("\t")[:5]
         # HLE only real library code: in a library section, or identified by name.
         # Heuristically labelled functions in .text are lifted.
@@ -33,7 +38,7 @@ def generate(xbe, out, lift=True, log=None):
         elif label in LIFT_LABELS or label in HLE_LABELS or addr in LIFT_ANYWAY:
             lift_list.append(addr)
     import re
-    hle_dir = os.path.join(ROOT, "runtime", "hle")
+    hle_dir = hle_dir or os.path.join(ROOT, "runtime", "hle")
     wraps = []
     for f in os.listdir(hle_dir):                  # hand-written HLE replaces lifting
         if f.endswith(".cpp"):
@@ -51,10 +56,10 @@ def generate(xbe, out, lift=True, log=None):
     py = sys.executable
     if lift:
         subprocess.run([py, "-I", os.path.join(HERE, "lift.py"), xbe, out, "@" + os.path.join(out, "lift_list.txt"),
-                        "--extern", ",".join(externs), "--wrap", ",".join(wraps)], check=True, stdout=log, stderr=log)
+                        "--extern", ",".join(externs), "--wrap", ",".join(wraps)], check=True, stdout=log, stderr=log, env=env)
     subprocess.run([py, "-I", os.path.join(HERE, "gen_hle_stubs.py"), xbe, os.path.join(out, "extern_list.txt"),
-                    os.path.join(out, "hle_libs_generated.cpp"), os.path.join(ROOT, "runtime", "hle")],
-                   check=True, stdout=log, stderr=log)
+                    os.path.join(out, "hle_libs_generated.cpp"), hle_dir],
+                   check=True, stdout=log, stderr=log, env=env)
 
 
 def main():

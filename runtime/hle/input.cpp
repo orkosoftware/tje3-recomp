@@ -4,7 +4,9 @@
 // connected. State comes from input_poll(), which also replays TJE_INPUT, a script
 // of timed presses for headless runs:
 //   TJE_INPUT="3000:start,4500:a,6000:down,7000:a@2"   (milliseconds after boot : button[@player])
-// Buttons: up down left right start back lthumb rthumb a b x y black white lt rt.
+// A script that starts with "menu," counts its times from the main menu's first appearance
+// (the title screens before it take a different time on every run) and presses Start until then.
+// Buttons: up down left right start back lthumb rthumb a b x y black white lt rt; sleft sright sup sdown push the left stick.
 // With a window, the keyboard also drives the pad: arrows, Enter = START,
 // Esc = BACK, Z/Space = A, X = B, A = X, S = Y, Q/W = triggers, C/V = white/black.
 // Each PC controller (XInput) maps onto the Xbox pad: sticks,
@@ -38,6 +40,7 @@ uint32_t g_packet = 0;
 struct Press { int64_t at_ms; std::string button; int64_t hold_ms; int port; };   // "ms:button[@player][:hold]"
 std::vector<Press> g_script;
 std::chrono::steady_clock::time_point g_start = std::chrono::steady_clock::now();
+bool g_wait_menu = false;           // the script's clock starts at the main menu, which hasn't shown yet
 
 void load_script() {
     static bool loaded = false;
@@ -47,6 +50,7 @@ void load_script() {
     if (!s) return;
     std::string spec = s;
     size_t p = 0;
+    if (!spec.compare(0, 5, "menu,")) { g_wait_menu = true; p = 5; }
     while (p < spec.size()) {
         size_t q = spec.find(',', p);
         if (q == std::string::npos) q = spec.size();
@@ -206,12 +210,21 @@ void input_poll(uint32_t gamepad, int port) {
                       std::chrono::steady_clock::now() - g_start).count();
     static const char* digital[] = {"up", "down", "left", "right", "start", "back", "lthumb", "rthumb"};
     static const char* analog[] = {"a", "b", "x", "y", "black", "white", "lt", "rt"};
+    if (g_wait_menu) {                  // through the title screens: Start, now and then
+        if (port == 0 && now > 2000 && now % 1500 < 150) W16(gamepad, R16(gamepad) | (1u << 4));
+        return;
+    }
     for (const Press& pr : g_script) {
         if (pr.port != port || now < pr.at_ms || now > pr.at_ms + pr.hold_ms) continue;
         for (int i = 0; i < 8; i++) {
             if (pr.button == digital[i]) W16(gamepad, R16(gamepad) | (1u << i));
             if (pr.button == analog[i]) W8(gamepad + 2 + i, 255);
         }
+        // The left stick pushed all the way, to walk: sleft sright sup sdown.
+        if (pr.button == "sleft") W16(gamepad + 10, (uint16_t)(int16_t)-32767);
+        if (pr.button == "sright") W16(gamepad + 10, 32767);
+        if (pr.button == "sup") W16(gamepad + 12, 32767);
+        if (pr.button == "sdown") W16(gamepad + 12, (uint16_t)(int16_t)-32767);
     }
 #ifdef __ANDROID__
     uint32_t keys = gpu::window_port_keys(port);
@@ -253,6 +266,13 @@ void input_poll(uint32_t gamepad, int port) {
 }
 
 }  // namespace
+
+void input_script_at_menu() {
+    if (!g_wait_menu) return;
+    g_wait_menu = false;
+    g_start = std::chrono::steady_clock::now();
+    hle_log("[input] the script's clock starts here, at the main menu");
+}
 
 void hle_001ac958(Cpu* c) { RET(c, 0, 2); }                       // XInitDevices(count, types)
 void hle_001ac95d(Cpu* c) {                                       // XGetDevices(type) -> port mask

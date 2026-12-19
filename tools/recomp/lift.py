@@ -135,6 +135,10 @@ class Lifter:
             if not (lo <= t < hi) or table <= t < table + 4 * (k + 1):
                 break
             targets.append(t)
+        if not targets and byte_table is not None and 0 < byte_table - table <= 4 * 256:
+            # No bound in sight, but the byte index table sits right after the jump table: that is its length.
+            n = (byte_table - table) // 4
+            targets = [t for t in struct.unpack(f"<{n}I", self.img.read(table, 4 * n)) if self.is_code(t)]
         if not targets:
             raise LiftError(f"unbounded jump table at {ins.address:#x}")
         return sorted(set(targets))
@@ -824,10 +828,11 @@ SSE_OPS = {"movaps", "movups", "movss", "addps", "subps", "mulps", "shufps", "cv
 
 def load_function_starts(root):
     starts = set()
-    for line in open(os.path.join(root, "analysis", "function_map.tsv"), encoding="utf-8").read().splitlines()[1:]:
+    other = os.environ.get("TJE_FUNCTION_MAP")       # another build of the game (tools/recomp/port_build.py)
+    for line in open(other or os.path.join(root, "analysis", "function_map.tsv"), encoding="utf-8").read().splitlines()[1:]:
         starts.add(int(line.split("\t", 1)[0], 16))
     cg = os.path.join(root, "analysis", "decomp", "levelgen_callgraph.tsv")
-    if os.path.exists(cg):
+    if os.path.exists(cg) and not other:
         for line in open(cg).read().splitlines():
             parts = line.split("\t")
             starts.add(int(parts[0], 16))

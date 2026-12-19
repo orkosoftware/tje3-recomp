@@ -1,7 +1,7 @@
 """Assemble a release: the public source folder, the Windows zip and the Android app.
 
 Usage: python make_release.py --out <dir> --vulkan <Vulkan SDK dir> --android-sdk <dir> --shaderc <dir>
-                              --lifted <build/recomp_all> [--version v2.0.1] [--no-zip]
+                              --lifted <build/recomp_all> [--european <folder>] [--version v2.1.0] [--no-zip]
 
 The Windows program and the Android app hold the game's program in translated
 form, and none of the game's files: each asks for the player's own copy on
@@ -28,12 +28,17 @@ import zipfile
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 GAME_DATA = os.path.join(REPO, "original", "xiso_extracted")
+EUROPEAN_DATA = os.path.join(REPO, "extracted", "pal")       # the European disc, extracted (--european)
+EUROPEAN = ("BRITISH", "FRENCH", "GERMAN", "ITALIAN", "SPANISH")
+# US addresses that need no place in the other languages: English sentences the runtime rewords
+# after checking their fingerprint (the ending message). There the game's own sentence stays.
+ENGLISH_ONLY = {"001ca118"}
 
 TOOLS = ["tools/recomp/build_game.py", "tools/recomp/lift.py", "tools/recomp/gen_hle_stubs.py",
+         "tools/recomp/match_build.py", "tools/recomp/port_build.py", "tools/recomp/build_all.py",
          "tools/emu/xbe_image.py", "tools/xdvdfs_extract.py", "tools/xbox_texture.py",
          "tools/android/android_build.py", "tools/android/build_apk.py", "tools/android/AndroidManifest.xml"]
 RELEASE_TOOLS = ["make_release.py", "README_PUBLIC.md"]
-RUNTIME_SOURCES = ("main", "runtime", "kernel", "trace", "sched", "settings", "audio_out")
 SYSTEM_LIBS = ("winmm", "kernel32", "user32", "gdi32", "shell32", "ole32", "oleaut32", "uuid", "advapi32", "comctl32", "comdlg32")
 NEVER_ANYWHERE = ["*.xbe", "*.iso", "*.xbx", "*.dmp", "lifted_*", "hle_libs_generated*"]
 NEVER_OURS = ["*.o", "*.obj", "*.pdb"]      # the compiler's own start-up objects are fine
@@ -118,36 +123,46 @@ def title_icon(path):
             f.write(png)
 
 
+def european_ports():
+    """The runtime written out for each European program (build/pal_<language>/src), from today's
+    source. A program is translated again only if its translation is missing."""
+    us = os.path.join(GAME_DATA, "default.xbe")
+    for language in EUROPEAN:
+        name = "pal_" + language.lower()
+        out = os.path.join(REPO, "build", name)
+        os.makedirs(out, exist_ok=True)
+        args = [sys.executable, "-I", os.path.join(REPO, "tools", "recomp", "port_build.py"), us,
+                os.path.join(EUROPEAN_DATA, f"TJEIII_RELEASE{language}.xbe"), name, "--no-build"]
+        if os.path.exists(os.path.join(out, "recomp", "lifted.h")):
+            args.append("--no-lift")
+        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        with open(os.path.join(out, "port.log"), "w", encoding="utf-8") as f:
+            f.write(r.stdout)
+        if r.returncode:
+            sys.exit(f"RELEASE STOPPED: the {language.lower()} program could not be prepared:\n" + r.stdout[-3000:])
+        report = os.path.join(out, "port_report.tsv")
+        lost = [line for line in open(report, encoding="utf-8", errors="replace")] if os.path.exists(report) else []
+        lost = sorted({line.strip() for line in lost if "NOT PLACED" in line and line.split("\t")[1] not in ENGLISH_ONLY})
+        if lost:
+            sys.exit(f"RELEASE STOPPED: {len(lost)} address(es) have no place in the {language.lower()} program:\n" + "\n".join(lost[:20]))
+        print(f"{name}: runtime written")
+
+
 def windows_game(out_exe, lifted, vulkan, version):
-    """The Windows program for sharing: the game's translated program and no game files.
-    On first start it copies the player's own disc image or game folder beside itself."""
+    """The Windows program for sharing: the game translated from each of its six programs
+    (the US disc's and the European disc's five) and no game files. On first start it
+    copies the player's own disc image or game folder beside itself."""
+    sys.path.insert(0, os.path.join(REPO, "tools", "recomp"))
+    import build_all
     work = out_exe + ".work"
     if os.path.isdir(work):
         shutil.rmtree(work)
     os.makedirs(work)
     lifted = os.path.abspath(lifted)
     runtime = os.path.join(REPO, "runtime")
+    european_ports()
     # No folder names from this PC inside the program.
     hide = [f"-ffile-prefix-map={p}=." for p in (REPO, REPO.replace("\\", "/"), lifted, lifted.replace("\\", "/"))]
-    base = ["clang++", "-c", "-O2", "-DNDEBUG", "-DTJE_SHARED_BUILD", "-std=gnu++17", "-I", runtime, "-I", lifted,
-            "-I", os.path.join(vulkan, "Include")] + hide
-    sources = [(os.path.join(runtime, n + ".cpp"), []) for n in RUNTIME_SOURCES]
-    sources += [(f, []) for f in sorted(glob.glob(os.path.join(runtime, "hle", "*.cpp")))]
-    sources += [(f, []) for f in sorted(glob.glob(os.path.join(runtime, "gpu", "*.cpp")))]
-    sources.append((os.path.join(lifted, "hle_libs_generated.cpp"), []))
-    sources += [(f, ["-w"]) for f in sorted(glob.glob(os.path.join(lifted, "lifted_*.cpp")))]
-    objects, jobs = [], []
-    for i, (source, extra) in enumerate(sources):
-        objects.append(os.path.join(work, f"o{i:03d}.o"))
-        jobs.append(base + extra + [source, "-o", objects[-1]])
-
-    def run(args):
-        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        return r.returncode, r.stdout
-    with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 2) as pool:
-        for code, output in pool.map(run, jobs):
-            if code:
-                sys.exit("RELEASE STOPPED: the Windows program didn't compile:\n" + output[-3000:])
     numbers = (version.lstrip("v").split("-")[0].split(".") + ["0"] * 4)[:4]
     res = os.path.join(work, "res.o")
     for n in ("tje3.rc", "tje3.manifest"):
@@ -155,15 +170,10 @@ def windows_game(out_exe, lifted, vulkan, version):
     title_icon(os.path.join(work, "tje3.ico"))
     subprocess.run(["llvm-windres", f"-DTJE_VERSION_COMMAS={','.join(numbers)}",
                     f"-DTJE_VERSION_TEXT=\\\"{version.lstrip('v')}\\\"", "tje3.rc", "-o", res], cwd=work, check=True)
-    rsp = os.path.join(work, "link.rsp")
-    with open(rsp, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join('"' + o.replace("\\", "/") + '"' for o in objects + [res]))
     # Not stripped, with version details and no build date inside: virus scanners misjudged
     # an earlier stripped, anonymous program. -mwindows: no console window behind the game.
-    subprocess.run(["clang++", "-static", "-mwindows", "-Wl,--no-insert-timestamp", "@" + rsp, "-o", out_exe] +
-                   ["-l" + lib for lib in SYSTEM_LIBS], check=True)
+    build_all.build(out_exe, vulkan, work=os.path.join(work, "obj"), resources=[res], hide=hide, us_lifted=lifted)
     shutil.rmtree(work)
-    print(f"{out_exe}: {os.path.getsize(out_exe) >> 20} MB")
 
 
 def add_licenses(dst, vulkan, android_sdk):
@@ -189,10 +199,13 @@ def add_licenses(dst, vulkan, android_sdk):
 
 
 def android_app(out_apk, lifted, sdk, shaderc, vulkan, key_path):
-    """The Android app for sharing: the game's translated program and no game files.
-    On first launch it copies the player's own disc image or game folder into itself."""
-    sys.path[:0] = [os.path.join(REPO, "tools", "android"), os.path.join(REPO, "tools")]
+    """The Android app for sharing: the game translated from each of its six programs and no game
+    files. On first launch it copies the player's own disc image or game folder into itself.
+    Expects the European programs prepared (european_ports, which the Windows program runs)."""
+    sys.path[:0] = [os.path.join(REPO, "tools", "android"), os.path.join(REPO, "tools"), os.path.join(REPO, "tools", "recomp")]
     import android_build
+    import build_all
+    programs = [(name,) + build_all.language_dirs(name, os.path.abspath(lifted)) for name in build_all.LANGUAGES]
     import xbox_texture
     newest = lambda pattern: sorted(glob.glob(pattern))[-1]
     ndk = newest(os.path.join(sdk, "ndk", "*"))
@@ -201,10 +214,12 @@ def android_app(out_apk, lifted, sdk, shaderc, vulkan, key_path):
         shutil.rmtree(work)
     os.makedirs(work)
     libs = sorted(glob.glob(os.path.join(shaderc, "*.a")))
+    if not any(os.path.basename(f) == "libshaderc.a" for f in libs):
+        sys.exit(f"RELEASE STOPPED: no libshaderc.a in {shaderc}. Without it the Android app cannot start.")
     includes = [os.path.join(ndk, "sources", "third_party", "shaderc", "libshaderc", "include"), os.path.join(vulkan, "Include")]
     # No folder names from this PC inside the program.
     hide = [f"-ffile-prefix-map={p}=." for p in (REPO, REPO.replace("\\", "/"), os.path.abspath(lifted), os.path.abspath(lifted).replace("\\", "/"))]
-    so = android_build.compile_library(ndk, lifted, REPO, includes, libs, work, extra_flags=hide)
+    so = android_build.compile_library(ndk, lifted, REPO, includes, libs, work, extra_flags=hide, programs=programs)
     sys.path.insert(0, os.path.join(REPO, "tools", "emu"))
     from xbe_image import XbeImage
     # The icon is the game's own title image, read from the disc at release time; it isn't kept in the source.
@@ -285,26 +300,41 @@ def game_samples():
             if len(set(s)) >= 24:
                 samples.append(s)
                 got += 1
-    take(os.path.join(GAME_DATA, "default.xbe"), 60)
-    files = sorted(f for f in walk(GAME_DATA) if not f.endswith(".xbe") and os.path.getsize(f) < (1 << 26))
-    for f in rng.sample(files, min(30, len(files))):
-        take(f, 1)
+    for program in programs():
+        take(program, 60)
+    for top in (GAME_DATA, EUROPEAN_DATA):
+        files = sorted(f for f in walk(top) if not f.endswith(".xbe") and os.path.getsize(f) < (1 << 26))
+        for f in rng.sample(files, min(30, len(files))):
+            take(f, 1)
     return samples
 
 
+def programs():
+    """The game's six programs: the US disc's, and the European disc's five."""
+    return [os.path.join(GAME_DATA, "default.xbe")] + [os.path.join(EUROPEAN_DATA, f"TJEIII_RELEASE{n}.xbe") for n in EUROPEAN]
+
+
 def xbe_windows():
-    data = open(os.path.join(GAME_DATA, "default.xbe"), "rb").read()
-    start = int.from_bytes(data[0x108:0x10c], "little")      # past the header, which holds the game's title
-    return {data[o:o + 16]: o for o in range(start, len(data) - 16, 8) if len(set(data[o:o + 16])) >= 8}
+    """For each program: its 16-byte windows and where they are. And every window of any of them."""
+    each = []
+    for program in programs():
+        data = open(program, "rb").read()
+        start = int.from_bytes(data[0x108:0x10c], "little")      # past the header, which holds the game's title
+        each.append({data[o:o + 16]: o for o in range(start, len(data) - 16, 8) if len(set(data[o:o + 16])) >= 8})
+    return each, set().union(*each)
 
 
 def copied_run(data, windows):
-    """True if data holds 48 or more bytes in a row from the game's program.
+    """True if data holds 48 or more bytes in a row from one of the game's programs.
     Shorter matches are shared text such as API names or a table of hex digits."""
+    each, any_program = windows
     for o in range(max(0, len(data) - 39)):
-        x = windows.get(data[o:o + 16])
-        if x is not None and all(windows.get(data[o + k:o + k + 16]) == x + k for k in (8, 16, 24)):
-            return True
+        if data[o:o + 16] not in any_program:
+            continue
+        for one in each:
+            x = one.get(data[o:o + 16])
+            if x is not None and all(one.get(data[o + k:o + k + 16]) == x + k for k in (8, 16, 24)):
+                return True
     return False
 
 
@@ -332,7 +362,7 @@ def audit(tops, program):
                 problems.append(f"game data found in {path}")
             if not third and path != program and copied_run(data, windows):
                 problems.append(f"game code bytes found in {path}")
-    print(f"audit: {files} files, {bytes_total >> 20} MB, {len(samples)} game samples, {len(windows)} code windows")
+    print(f"audit: {files} files, {bytes_total >> 20} MB, {len(samples)} game samples, {len(windows[1])} code windows")
     return problems
 
 
@@ -343,16 +373,26 @@ def make_zip(folder, path):
 
 
 def main():
+    global EUROPEAN_DATA
     a = argparse.ArgumentParser()
     a.add_argument("--out", required=True)
     a.add_argument("--vulkan", required=True)
     a.add_argument("--android-sdk", required=True)
     a.add_argument("--shaderc", required=True, help="folder of shaderc .a files built for arm64-v8a")
-    a.add_argument("--version", default="v2.0.1")
+    a.add_argument("--version", default="v2.1.0")
+    a.add_argument("--european", default=EUROPEAN_DATA, help="the European disc, extracted to a folder")
     a.add_argument("--no-zip", action="store_true")
     a.add_argument("--lifted", "--android-lifted", required=True, help="folder of the game's translated C++ (build/recomp_all)")
     a.add_argument("--android-key", default=os.path.join(REPO, "userdata", "release_signing_key.json"))
     args = a.parse_args()
+    EUROPEAN_DATA = os.path.abspath(args.european)
+    missing = [p for p in programs() if not os.path.exists(p)]
+    if missing:
+        sys.exit("RELEASE STOPPED: a program of the game is missing: " + ", ".join(missing))
+    manifest = open(os.path.join(REPO, "tools", "android", "AndroidManifest.xml"), encoding="utf-8").read()
+    if f'android:versionName="{args.version.lstrip("v")}"' not in manifest:
+        sys.exit(f"RELEASE STOPPED: tools/android/AndroidManifest.xml is not version {args.version.lstrip('v')}. "
+                 "Set its versionName, and raise its versionCode by one.")
     out = os.path.abspath(args.out)
     if os.path.isdir(out):
         shutil.rmtree(out)

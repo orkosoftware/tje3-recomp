@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "gpu/gpu.h"
+#include "gpu/texture.h"
 #include "gpu/window.h"
 #include "settings.h"
 #include "kobj.h"
@@ -37,6 +38,9 @@ namespace tje {
 int kernel_install(uint32_t thunk_table);
 void kernel_tick();
 void kernel_set_paths(const std::string& data, const std::string& user);
+// Signs saved games copied from an Xbox for this program. Returns how many saves it
+// converted; *failed is how many it could not write.
+int kernel_adopt_xbox_saves(int* failed);
 void register_hle_libs();
 void install_gameplay_options();
 void kernel_set_dlc(const std::string& dir);
@@ -51,6 +55,18 @@ extern std::atomic<uint32_t> g_swaps;
 }
 
 using namespace tje;
+
+// The US disc's one program is default.xbe. The European disc has a program per language (its
+// default.xbe only asks which); its files differ a little from the US disc's, so an installed
+// copy keeps them in a folder of their own beside the US ones.
+#if TJE_LANG == 0
+static const char kDataDir[] = "data", kProgram[] = "default.xbe";
+#else
+static const char kDataDir[] = "data_eu";
+static const char* const kProgram = TJE_LANG == 1 ? "TJEIII_RELEASEBRITISH.xbe" : TJE_LANG == 2 ? "TJEIII_RELEASEFRENCH.xbe" :
+                               TJE_LANG == 3 ? "TJEIII_RELEASEGERMAN.xbe" : TJE_LANG == 4 ? "TJEIII_RELEASEITALIAN.xbe" :
+                                               "TJEIII_RELEASESPANISH.xbe";
+#endif
 
 static std::vector<uint8_t> read_file(const std::string& path) {
     std::vector<uint8_t> d;
@@ -107,7 +123,9 @@ static std::string exe_dir() {
     return fs::current_path(ec).generic_string();
 }
 
-#ifdef __ANDROID__
+#ifdef TJE_ENTRY
+int TJE_ENTRY(int argc, char** argv) {      // one of several programs in the same file (multi/all_languages.cpp)
+#elif defined(__ANDROID__)
 int tje_main(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
@@ -121,9 +139,9 @@ int main(int argc, char** argv) {
 #ifdef __ANDROID__
         if (true) {                              // always: the game may still be packed inside the app
 #else
-        if (std::filesystem::exists(exe_dir() + "/data/default.xbe", ec)) {
+        if (std::filesystem::exists(exe_dir() + "/" + kDataDir + "/" + kProgram, ec)) {
 #endif
-            data = exe_dir() + "/data";
+            data = exe_dir() + "/" + kDataDir;
             user = exe_dir() + "/userdata";
         } else {
 #ifdef TJE_SHARED_BUILD
@@ -134,6 +152,8 @@ int main(int argc, char** argv) {
         }
     }
     gpu::Options gopt;
+    std::string dump_textures;                   // --dump-textures <folder>: for texture pack makers
+    std::string program = kProgram;              // --xbe <name>: another program file in the data folder
     for (int i = 1; i < argc; i++) {
         bool more = i + 1 < argc;
         if (!std::strcmp(argv[i], "--headless")) headless = true;
@@ -144,12 +164,14 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--log")) log_path = argv[++i];
         else if (!std::strcmp(argv[i], "--dlc")) dlc = argv[++i];
         else if (!std::strcmp(argv[i], "--import")) import_from = argv[++i];
+        else if (!std::strcmp(argv[i], "--xbe")) program = argv[++i];
+        else if (!std::strcmp(argv[i], "--dump-textures")) { std::error_code ec; dump_textures = std::filesystem::absolute(argv[++i], ec).generic_string(); }
         else if (!std::strcmp(argv[i], "--scale")) { gopt.scale = std::atoi(argv[++i]); gopt.scale_forced = true; }
         else if (!std::strcmp(argv[i], "--window")) { windowed = true; std::sscanf(argv[++i], "%dx%d", &gopt.window_width, &gopt.window_height); }
     }
 #ifdef _WIN32
     if (!installed && !data_given) {             // a fresh download: everything goes beside the exe
-        data = exe_dir() + "/data";
+        data = exe_dir() + "/" + kDataDir;
         if (!user_given) user = exe_dir() + "/userdata";
     }
 #endif
@@ -177,11 +199,16 @@ int main(int argc, char** argv) {
     gpu::init(gopt);                             // first, so unpacking can show its progress
     if (!gpu::android_unpack_game_files()) return 1;
     if (!gpu::android_import_game(exe_dir())) return 1;     // a shared build: the player's own disc supplies the files
+    {   // Setup may have copied the other disc than this program is for: start again, in a program that fits.
+        std::error_code ec;
+        if (!std::filesystem::exists(data + "/" + program, ec)) gpu::android_restart();
+    }
 #endif
 #ifdef _WIN32
     if (!installed && !data_given && (!headless || !import_from.empty()) && !gpu::windows_import_game(import_from)) return 0;
 #endif
-    std::vector<uint8_t> xbe = read_file(data + "/default.xbe");
+    std::vector<uint8_t> xbe = read_file(data + "/" + program);
+    hle_log("[main] program: %s", program.c_str());
     if (xbe.size() < 0x1000 || std::memcmp(xbe.data(), "XBEH", 4) != 0) {
         std::fprintf(stderr, "cannot read %s/default.xbe\n", data.c_str());
         hle_log("cannot read %s/default.xbe", data.c_str());
@@ -223,6 +250,24 @@ int main(int argc, char** argv) {
         std::memcpy(g_mem + va, &xbe[raw], rsize < vsize ? rsize : vsize);
     }
     kernel_set_paths(data, user);
+    {
+        int failed = 0;
+        const int converted = kernel_adopt_xbox_saves(&failed);
+#ifdef _WIN32
+        // Told before the game's window opens. Not in tests, which must put nothing on screen.
+        if ((converted || failed) && !headless && !GetEnvironmentVariableA("TJE_WINDOW_HIDDEN", nullptr, 0)) {
+            std::string msg = "Found saved games from an Xbox.\n\n";
+            if (converted)
+                msg += std::to_string(converted) + (converted == 1 ? " Xbox save was" : " Xbox saves were") +
+                       " converted. You'll find " + (converted == 1 ? "it" : "them") + " under Load Game.\n"
+                       "The untouched originals are kept in the userdata\\xbox_saves folder.\n";
+            if (failed)
+                msg += std::string(converted ? "\n" : "") + std::to_string(failed) + (failed == 1 ? " Xbox save" : " Xbox saves") +
+                       " could not be converted, because the files could not be written. Check that the userdata folder is not read-only.\n";
+            MessageBoxA(nullptr, msg.c_str(), "ToeJam & Earl III", failed ? MB_ICONWARNING : MB_ICONINFORMATION);
+        }
+#endif
+    }
     kernel_set_dlc(dlc.empty() ? exe_dir() + "/DLC" : dlc);
     // Options are kept with the saved games; the Settings menu in the game changes them.
     // Versions before 2.0 kept them in tje3.ini beside the exe: that file moves over once.
@@ -244,11 +289,16 @@ int main(int argc, char** argv) {
     int missing = kernel_install(thunks);
     {   // The ending message calls its figure "% of the keys", but the game works it out from keys, levels
         // finished and albums together, so it reads 100 with keys still unfound. Same figure, honest words.
-        static const char now[] = "You have beaten the AntiFunk!  You have completed %d% of the game.  Do you want to continue playing?";
+        // Only the words that change are written here: 24 characters of the sentence, 35 in, become
+        // these 21, and the rest of the game's own sentence moves up to meet them.
+        static const char now[] = "have completed %d% of";
         char* at = (char*)g_mem + 0x1ca118;
         uint32_t h = 0x811c9dc5;                       // fingerprint of the sentence it replaces
         for (int i = 0; i < 103; i++) h = (h ^ (uint8_t)at[i]) * 0x01000193u;
-        if (h == 0x1bc238f9u && !at[103]) std::memcpy(at, now, sizeof now);
+        if (h == 0x1bc238f9u && !at[103]) {
+            std::memmove(at + 35 + 21, at + 35 + 24, 103 - 35 - 24 + 1);
+            std::memcpy(at + 35, now, 21);
+        }
         else hle_log("[boot] ending message not where expected; left as it is");
     }
     hle_log("[boot] %u lifted functions, entry %08x, kernel thunks %08x (%d imports without HLE)",
@@ -261,6 +311,7 @@ int main(int argc, char** argv) {
     ticker.detach();
 
 #ifndef __ANDROID__
+    if (!headless && !dump_textures.empty()) gpu::texture_dump_to(dump_textures);
     if (!headless) gpu::init(gopt);
 #endif
     // TJE_PEEK=<seconds>:<hex addr>:<hex len>[,...]: hex dump of guest memory at those times;

@@ -31,7 +31,8 @@ def main():
     img = XbeImage(xbe)
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
     names = {}
-    for line in open(os.path.join(ROOT, "analysis", "function_map.tsv"), encoding="utf-8").read().splitlines()[1:]:
+    fmap = os.environ.get("TJE_FUNCTION_MAP") or os.path.join(ROOT, "analysis", "function_map.tsv")
+    for line in open(fmap, encoding="utf-8").read().splitlines()[1:]:
         a, _s, _sec, _lab, _ev, name = line.split("\t")[:6]
         names[int(a, 16)] = name
     externs = [int(a, 16) for a in open(extern_list).read().replace(",", " ").split()]

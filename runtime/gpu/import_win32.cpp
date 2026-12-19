@@ -33,6 +33,16 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr char kXbeSha1[] = "eb00994059d1b7d357810a1d80c8878e8f14d10b";     // USA release
+// The European release: its default.xbe only asks for a language and starts one of five programs.
+constexpr char kEuropeSha1[] = "05ec81b370b86447c523555334693ac114d10275";
+struct EuropeProgram { const wchar_t* file; const char* sha1; };
+constexpr EuropeProgram kEuropePrograms[] = {
+    {L"tjeiii_releasebritish.xbe", "bfe019a4ab53f15af4b1111835a58b629a2defc4"},
+    {L"tjeiii_releasefrench.xbe", "3c6d0e8d2e00dde93f3e654c98c3b5ae8754255b"},
+    {L"tjeiii_releasegerman.xbe", "10731e033564ee3309b2bbb93b56d6d2b9def61f"},
+    {L"tjeiii_releaseitalian.xbe", "0bd84a41783ecaac36eaf98ef154c8381ee691cc"},
+    {L"tjeiii_releasespanish.xbe", "41a79241ff78b5fc4a71ae21a24caf9e61b76702"},
+};
 constexpr uint32_t kTitleId = 0x5345000F;
 constexpr uint64_t kSector = 2048;
 // Where the game partition starts: extracted-style images, then full disc dumps.
@@ -100,6 +110,7 @@ struct Piece { std::wstring rel; uint64_t offset, size; };    // rel uses '/'; o
 struct Source {
     fs::path path;
     bool iso = false;
+    bool europe = false;                        // the European release: five programs, files in data_eu
     uint64_t size = 0;
     std::vector<Piece> files;
 };
@@ -206,41 +217,67 @@ void folder_files(const fs::path& root, std::vector<Piece>& out, uint64_t& total
     }
 }
 
-// Checks that path is the supported game. Fills source, or returns the reason it isn't.
+// Whether a file of the game is one of the programs that mark a finished copy: they are copied last.
+bool is_program(const Source& s, const std::wstring& rel) {
+    const std::wstring name = lower(rel);
+    if (!s.europe) return name == L"default.xbe";
+    for (const EuropeProgram& p : kEuropePrograms)
+        if (name == p.file) return true;
+    return false;
+}
+
+// Checks that path is a supported copy of the game. Fills source, or returns the reason it isn't.
 std::wstring inspect_source(const fs::path& path, Source& s) {
+#ifdef TJE_ENTRY
+    const std::wstring wrong = L"This isn't a supported copy of the game. The USA and European Xbox releases work.";
+#else
     const std::wstring wrong = L"This isn't the supported copy of the game. Only the USA Xbox release works.";
+#endif
     std::error_code ec;
     s = Source();
     s.path = path;
+    FILE* f = nullptr;                          // the disc image, when it is one
     if (fs::is_directory(path, ec)) {
-        fs::path xbe;
-        for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec))
-            if (lower(it->path().filename().wstring()) == L"default.xbe") xbe = it->path();
-        if (xbe.empty()) return L"That folder has no default.xbe, so it isn't an extracted copy of the game.";
-        FILE* f = _wfopen(xbe.c_str(), L"rb");
-        if (!f) return L"default.xbe in that folder can't be read.";
-        const bool ok = sha1_range(f, 0, size_of(xbe)) == kXbeSha1;
-        std::fclose(f);
-        if (!ok) return wrong;
         folder_files(path, s.files, s.size);
-        return L"";
-    }
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) return L"That file can't be read.";
-    s.iso = true;
-    std::wstring problem;
-    if (!iso_files(f, size_of(path), s.files)) {
-        problem = L"That file isn't an Xbox disc image. It must be an uncompressed .iso.";
     } else {
-        const Piece* xbe = nullptr;
-        for (const Piece& p : s.files) {
-            s.size += p.size;
-            if (lower(p.rel) == L"default.xbe") xbe = &p;
+        f = _wfopen(path.c_str(), L"rb");
+        if (!f) return L"That file can't be read.";
+        s.iso = true;
+        if (!iso_files(f, size_of(path), s.files)) {
+            std::fclose(f);
+            return L"That file isn't an Xbox disc image. It must be an uncompressed .iso.";
         }
-        if (!xbe) problem = L"That disc image has no default.xbe.";
-        else if (sha1_range(f, xbe->offset, xbe->size) != kXbeSha1) problem = wrong;
+        for (const Piece& p : s.files) s.size += p.size;
     }
-    std::fclose(f);
+    // The SHA-1 of a file in the top folder of the copy, or "" when it isn't there.
+    auto sha1_of = [&](const std::wstring& name) -> std::string {
+        for (const Piece& p : s.files) {
+            if (lower(p.rel) != name) continue;
+            if (f) return sha1_range(f, p.offset, p.size);
+            const fs::path file = path / p.rel;
+            FILE* one = _wfopen(file.c_str(), L"rb");
+            if (!one) return "";
+            const std::string h = sha1_range(one, 0, size_of(file));
+            std::fclose(one);
+            return h;
+        }
+        return "";
+    };
+    std::wstring problem;
+    const std::string xbe = sha1_of(L"default.xbe");
+    if (xbe.empty()) {
+        problem = s.iso ? L"That disc image has no default.xbe." : L"That folder has no default.xbe, so it isn't an extracted copy of the game.";
+    } else if (xbe == kXbeSha1) {
+    }
+#ifdef TJE_ENTRY
+    else if (xbe == kEuropeSha1) {
+        s.europe = true;
+        for (const EuropeProgram& p : kEuropePrograms)
+            if (sha1_of(p.file) != p.sha1) problem = wrong;
+    }
+#endif
+    else problem = wrong;
+    if (f) std::fclose(f);
     return problem;
 }
 
@@ -273,25 +310,137 @@ const wchar_t* offer_name(uint32_t offer) {
 
 // ---------------------------------------------------------------- the window
 
-enum { ID_ISO = 101, ID_FOLDER, ID_ADD_DLC, ID_CLEAR_DLC, ID_INSTALL,
-       WM_SOURCE_CHECKED = WM_APP + 1, WM_DLC_CHECKED, WM_PROGRESS, WM_FINISHED };
+enum { ID_ISO = 101, ID_FOLDER, ID_ADD_DLC, ID_CLEAR_DLC, ID_INSTALL, ID_SAVES, ID_ISO2, ID_FOLDER2, ID_CLEAR2,
+       WM_SOURCE_CHECKED = WM_APP + 1, WM_DLC_CHECKED, WM_PROGRESS, WM_FINISHED, WM_SOURCE2_CHECKED };
+
+#ifdef TJE_ENTRY
+const bool kTwoDiscs = true;                    // this program runs both releases, so a first install can take both discs
+#else
+const bool kTwoDiscs = false;
+#endif
 
 HWND g_win, g_source_box, g_source_status, g_dlc_box, g_dlc_status, g_install, g_bar, g_status;
-HWND g_iso_btn, g_folder_btn, g_add_btn, g_clear_btn;
+HWND g_iso_btn, g_folder_btn, g_add_btn, g_clear_btn, g_saves_btn, g_saves_box, g_saves_status;
 HFONT g_font;
 fs::path g_home;                                // the folder holding the program
 Source g_source;
+// The other release, chosen as well on a first install: optional, and only needed for its languages.
+Source g_source2;
+HWND g_source2_box, g_source2_status, g_iso2_btn, g_folder2_btn, g_clear2_btn;
+bool g_source2_ok = false, g_source2_checking = false;
+int g_source2_check = 0;
+std::wstring g_source2_text;                    // what its check said
 std::vector<fs::path> g_dlc_folders;
 std::map<uint32_t, fs::path> g_packs;
 bool g_source_ok = false, g_source_checking = false, g_dlc_checking = false, g_copying = false, g_done = false;
+fs::path g_old_user;                            // an older install's userdata folder, to bring its saved games over
+bool g_adding = false;                          // a disc is installed already; this run adds the other one
+bool g_saves_ok = false;                        // one was chosen and holds saved games
+std::atomic<bool> g_saves_failed{false};
 std::atomic<bool> g_cancel{false};
 int g_source_check = 0, g_dlc_check = 0;        // only the newest check's answer counts
 
 struct Checked { int id; Source source; std::wstring problem; std::map<uint32_t, fs::path> packs; size_t files = 0; };
 
+// Both boxes hold the same release: there is nothing for the second one to add.
+bool same_release_twice() { return g_source_ok && g_source2_ok && g_source.europe == g_source2.europe; }
+
 void update_controls() {
-    EnableWindow(g_install, g_source_ok && !g_source_checking && !g_dlc_checking && !g_copying);
-    for (HWND h : {g_iso_btn, g_folder_btn, g_add_btn, g_clear_btn}) EnableWindow(h, !g_copying);
+    EnableWindow(g_install, g_source_ok && !g_source_checking && !g_source2_checking && !same_release_twice() && !g_dlc_checking && !g_copying);
+    for (HWND h : {g_iso_btn, g_folder_btn, g_add_btn, g_clear_btn, g_saves_btn, g_iso2_btn, g_folder2_btn, g_clear2_btn})
+        if (h) EnableWindow(h, !g_copying);
+}
+
+void show_second_status() {
+    if (!g_source2_status || g_source2_checking) return;
+    const wchar_t* twice = g_source2.europe ? L"That is the European release again. Choose your USA disc here, or press Clear to install one disc."
+                                            : L"That is the USA release again. Choose your European disc here, or press Clear to install one disc.";
+    SetWindowTextW(g_source2_status, same_release_twice() ? twice : g_source2_text.c_str());
+    InvalidateRect(g_source2_status, nullptr, TRUE);
+}
+
+// Saved games sit in <userdata>/E/UDATA/<title id>, one folder each.
+size_t count_saves(const fs::path& user) {
+    std::error_code ec;
+    size_t n = 0;
+    for (fs::directory_iterator it(user / L"E" / L"UDATA" / L"5345000f", ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_directory(ec)) n++;
+    return n;
+}
+
+// The userdata folder of an install at or around the chosen folder: the player may point at the old
+// install, at its "game" folder (versions before 2.0), at userdata itself or at the game files inside.
+fs::path find_userdata(const fs::path& chosen) {
+    const fs::path up = chosen.parent_path();
+    for (const fs::path& c : {chosen / L"game" / L"userdata", chosen / L"userdata", chosen, up / L"userdata", up})
+        if (count_saves(c)) return c;
+    return {};
+}
+
+// Saved games as an Xbox keeps them (E:\UDATA\5345000f\<save>\SaveMeta.xbx), copied off a console:
+// the folder holding the save folders, at or around the chosen one.
+size_t count_xbox_saves(const fs::path& folder) {
+    std::error_code ec;
+    size_t n = 0;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_directory(ec) && fs::exists(it->path() / L"SaveMeta.xbx", ec)) n++;
+    return n;
+}
+fs::path find_xbox_saves(const fs::path& chosen) {
+    const fs::path up = chosen.parent_path();
+    for (const fs::path& c : {chosen, chosen / L"5345000f", chosen / L"UDATA" / L"5345000f", chosen / L"E" / L"UDATA" / L"5345000f"})
+        if (count_xbox_saves(c)) return c;
+    if (lower(up.filename().wstring()) == L"5345000f" && count_xbox_saves(up)) return up;      // one save's own folder
+    return {};
+}
+
+void choose_saves(const fs::path& chosen, bool asked) {
+    fs::path user = find_userdata(chosen);
+    const bool xbox = user.empty() && asked && !find_xbox_saves(chosen).empty();
+    if (xbox) user = find_xbox_saves(chosen);
+    std::error_code ec;
+    if (!user.empty() && fs::equivalent(user, g_home / L"userdata", ec)) return;      // this install's own
+    if (user.empty() && !asked) return;
+    g_saves_ok = !user.empty();
+    g_old_user = user;
+    SetWindowTextW(g_saves_box, g_saves_ok ? user.c_str() : chosen.c_str());
+    const size_t n = !g_saves_ok ? 0 : xbox ? count_xbox_saves(user) : count_saves(user);
+    const std::wstring text = !g_saves_ok ? L"No saved games found there. Choose the older version's folder, or an Xbox's 5345000f saves folder."
+                              : xbox ? std::to_wstring(n) + (n == 1 ? L" saved game from an Xbox found. It is" : L" saved games from an Xbox found. They are") +
+                                       L" copied; the folder is left as it is."
+                              : std::to_wstring(n) + (n == 1 ? L" saved game found. It is" : L" saved games found. They are") +
+                                L" copied along with your options; the old folder is left as it is.";
+    SetWindowTextW(g_saves_status, text.c_str());
+    InvalidateRect(g_saves_status, nullptr, TRUE);
+}
+
+// Brings an older install's saved games and options into this one. Nothing already here is replaced.
+bool copy_saves(const fs::path& from) {
+    const fs::path to = g_home / L"userdata";
+    std::error_code ec;
+    fs::create_directories(to, ec);
+    bool ok = !ec;
+    const auto opts = fs::copy_options::recursive | fs::copy_options::skip_existing;
+    if (!fs::exists(from / L"E", ec) && count_xbox_saves(from)) {      // an Xbox's saves folder: the game signs them for itself when it starts
+        const fs::path slot = to / L"E" / L"UDATA" / L"5345000f";
+        fs::create_directories(slot, ec);
+        fs::copy(from, slot, opts, ec);
+        hle_log("[import] saved games from an Xbox: %s", ec ? "failed" : "copied");
+        return !ec;
+    }
+    for (const wchar_t* part : {L"E", L"save_backups"}) {
+        if (!fs::exists(from / part, ec)) continue;
+        fs::copy(from / part, to / part, opts, ec);
+        ok = ok && !ec;
+    }
+    // Options: settings.ini since 2.0, tje3.ini beside the userdata folder before that.
+    for (const fs::path& ini : {from / L"settings.ini", from.parent_path() / L"tje3.ini"})
+        if (fs::exists(ini, ec)) {
+            fs::copy_file(ini, to / L"settings.ini", fs::copy_options::skip_existing, ec);
+            break;
+        }
+    hle_log("[import] saved games from an older install: %s", ok ? "copied" : "failed");
+    return ok;
 }
 
 std::wstring pick_folder(const wchar_t* title) {
@@ -331,6 +480,20 @@ void check_source(const std::wstring& path) {
         auto* r = new Checked{id};
         r->problem = inspect_source(path, r->source);
         PostMessageW(g_win, WM_SOURCE_CHECKED, 0, (LPARAM)r);
+    }).detach();
+}
+
+void check_source2(const std::wstring& path) {
+    g_source2_ok = false;
+    g_source2_checking = true;
+    SetWindowTextW(g_source2_box, path.c_str());
+    SetWindowTextW(g_source2_status, L"Checking...");
+    update_controls();
+    const int id = ++g_source2_check;
+    std::thread([id, path] {
+        auto* r = new Checked{id};
+        r->problem = inspect_source(path, r->source);
+        PostMessageW(g_win, WM_SOURCE2_CHECKED, 0, (LPARAM)r);
     }).detach();
 }
 
@@ -387,7 +550,8 @@ bool copy_piece(FILE* in, uint64_t offset, uint64_t size, const fs::path& target
 }
 
 // The worker: content packs, then the game's files with default.xbe last, whose presence marks a finished copy.
-void copy_everything(Source source, std::map<uint32_t, fs::path> packs) {
+// second is the other release when both discs are installed at once; it has no files otherwise.
+void copy_everything(Source source, Source second, std::map<uint32_t, fs::path> packs, fs::path old_user) {
     struct Job { fs::path from; uint64_t offset, size; fs::path to; };
     std::vector<Job> jobs;
     uint64_t need = 0;
@@ -399,12 +563,22 @@ void copy_everything(Source source, std::map<uint32_t, fs::path> packs) {
         folder_files(path, files, total);
         for (const Piece& p : files) jobs.push_back({path / p.rel, 0, p.size, g_home / L"DLC" / name / p.rel});
     }
-    const Piece* xbe = nullptr;
-    for (const Piece& p : source.files) {
-        if (lower(p.rel) == L"default.xbe") { xbe = &p; continue; }
-        jobs.push_back({source.iso ? source.path : source.path / p.rel, p.offset, p.size, g_home / L"data" / p.rel});
+    const fs::path data = g_home / (source.europe ? L"data_eu" : L"data");
+    for (const Source* one : {&source, &second}) {
+        const Source& src = *one;
+        const fs::path into = g_home / (src.europe ? L"data_eu" : L"data");
+        for (int last = 0; last < 2; last++)    // the programs last: their presence marks a finished copy
+            for (const Piece& p : src.files) {
+                if (is_program(src, p.rel) != (last == 1)) continue;
+                // The names the programs are looked for by, whatever the copy's own capitals.
+                std::wstring rel = p.rel;
+                if (last) {
+                    for (wchar_t& ch : rel) ch = (wchar_t)std::towupper(ch);
+                    rel = src.europe ? rel.substr(0, rel.size() - 4) + L".xbe" : L"default.xbe";
+                }
+                jobs.push_back({src.iso ? src.path : src.path / p.rel, p.offset, p.size, into / rel});
+            }
     }
-    if (xbe) jobs.push_back({source.iso ? source.path : source.path / xbe->rel, xbe->offset, xbe->size, g_home / L"data" / L"default.xbe"});
     for (const Job& j : jobs) need += j.size;
 
     auto finish = [](const wchar_t* problem) {
@@ -413,7 +587,7 @@ void copy_everything(Source source, std::map<uint32_t, fs::path> packs) {
         if (g_win) PostMessageW(g_win, WM_FINISHED, problem == nullptr, (LPARAM)problem);
     };
     std::error_code ec;
-    fs::create_directories(g_home / L"data", ec);
+    fs::create_directories(data, ec);
     fs::create_directories(g_home / L"DLC", ec);
     if (ec) return finish(L"Windows won't allow writing to the game's folder. Move the folder out of Program Files, "
                           L"for example to Documents or another drive, and start the game again.");
@@ -424,16 +598,20 @@ void copy_everything(Source source, std::map<uint32_t, fs::path> packs) {
                       L"another drive, then try again.", (double)(need + kSpare) / (1 << 30), (double)free_bytes.QuadPart / (1 << 30));
         return finish(text);
     }
+    if (!old_user.empty() && !copy_saves(old_user)) g_saves_failed = true;      // told at the end; the game still installs
     std::vector<uint8_t> buf(1 << 20);
     uint64_t done = 0;
-    FILE* image = source.iso ? _wfopen(source.path.c_str(), L"rb") : nullptr;
-    bool ok = !source.iso || image;
+    std::map<fs::path, FILE*> images;           // each disc image is opened once
+    bool ok = true;
+    for (const Source* one : {&source, &second})
+        if (one->iso && !one->files.empty()) ok = (images[one->path] = _wfopen(one->path.c_str(), L"rb")) != nullptr && ok;
     DWORD shown = 0;
     for (size_t i = 0; ok && i < jobs.size(); i++) {
         const Job& j = jobs[i];
-        FILE* in = image && j.from == source.path ? image : _wfopen(j.from.c_str(), L"rb");
+        const auto image = images.find(j.from);
+        FILE* in = image != images.end() ? image->second : _wfopen(j.from.c_str(), L"rb");
         ok = in && copy_piece(in, j.offset, j.size, j.to, buf, done);
-        if (in && in != image) std::fclose(in);
+        if (in && image == images.end()) std::fclose(in);
         if (!ok) hle_log("[import] failed on file %zu of %zu", i + 1, jobs.size());
         const DWORD now = GetTickCount();
         if (g_win && (now - shown > 100 || i + 1 == jobs.size())) {
@@ -441,7 +619,8 @@ void copy_everything(Source source, std::map<uint32_t, fs::path> packs) {
             PostMessageW(g_win, WM_PROGRESS, (WPARAM)(need ? done * 1000 / need : 1000), 0);
         }
     }
-    if (image) std::fclose(image);
+    for (const auto& [path, f] : images)
+        if (f) std::fclose(f);
     if (g_cancel) return finish(L"");
     finish(ok ? nullptr : L"A file couldn't be read or written. Check that the drive has free space and that your copy of "
                           L"the game is complete, then press Install again.");
@@ -454,28 +633,55 @@ HWND add(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int
     return c;
 }
 
+// A first install can take the other release as well; adding a disc later has only the one to choose.
+const int kSecondRow = 100;
+bool second_disc_row() { return kTwoDiscs && !g_adding; }
+
 void build_ui() {
     const DWORD tab = WS_TABSTOP;
-    add(L"STATIC", L"This download holds none of the game's files. To play, it needs your own copy of the game, "
-        L"which is copied into this program's folder.", 0, 16, 14, 610, 36);
+    add(L"STATIC", g_adding ? L"Add your other disc. Its files are copied into this program's folder, beside the copy of the game "
+                              L"that is already installed. Close this window to go back to the game without adding it."
+                            : L"This download holds none of the game's files. To play, it needs your own copy of the game, "
+                              L"which is copied into this program's folder.", 0, 16, 14, 610, 36);
+#ifdef TJE_ENTRY
+    add(L"STATIC", L"Your copy of the game (USA or European Xbox disc):", 0, 16, 60, 400, 20);
+#else
     add(L"STATIC", L"Your copy of the game (USA Xbox disc):", 0, 16, 60, 400, 20);
+#endif
     g_source_box = add(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL, 16, 82, 610, 24, 0, WS_EX_CLIENTEDGE);
     g_iso_btn = add(L"BUTTON", L"Choose disc image (.iso)...", tab, 16, 114, 200, 30, ID_ISO);
     g_folder_btn = add(L"BUTTON", L"Choose extracted folder...", tab, 226, 114, 200, 30, ID_FOLDER);
     g_source_status = add(L"STATIC", L"", 0, 16, 150, 610, 20);
 
-    add(L"STATIC", L"Downloadable content folders (optional):", 0, 16, 180, 400, 20);
-    g_dlc_box = add(L"LISTBOX", L"", WS_VSCROLL | LBS_NOSEL, 16, 202, 610, 62, 0, WS_EX_CLIENTEDGE);
-    g_add_btn = add(L"BUTTON", L"Add DLC folder...", tab, 16, 270, 200, 30, ID_ADD_DLC);
-    g_clear_btn = add(L"BUTTON", L"Clear list", tab, 226, 270, 120, 30, ID_CLEAR_DLC);
-    g_dlc_status = add(L"STATIC", L"", 0, 16, 306, 610, 36);
+    int d = 0;                                  // how far the rest is moved down by the second disc's row
+    if (second_disc_row()) {
+        add(L"STATIC", L"Your other disc (optional). One disc is all the game needs: add the European disc only for its "
+                       L"other languages (French, German, Italian, Spanish and UK English).", 0, 16, 180, 610, 36);
+        g_source2_box = add(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL, 16, 220, 290, 24, 0, WS_EX_CLIENTEDGE);
+        g_iso2_btn = add(L"BUTTON", L"Disc image...", tab, 316, 217, 110, 30, ID_ISO2);
+        g_folder2_btn = add(L"BUTTON", L"Folder...", tab, 432, 217, 110, 30, ID_FOLDER2);
+        g_clear2_btn = add(L"BUTTON", L"Clear", tab, 548, 217, 78, 30, ID_CLEAR2);
+        g_source2_status = add(L"STATIC", L"", 0, 16, 252, 610, 20);
+        d = kSecondRow;
+    }
 
-    add(L"STATIC", L"The game is copied to:", 0, 16, 348, 400, 20);
-    add(L"EDIT", g_home.c_str(), ES_READONLY | ES_AUTOHSCROLL, 16, 370, 610, 24, 0, WS_EX_CLIENTEDGE);
-    g_status = add(L"STATIC", L"", 0, 16, 406, 610, 36);
-    g_bar = add(PROGRESS_CLASSW, L"", PBS_SMOOTH, 16, 446, 480, 24);
+    add(L"STATIC", L"Downloadable content folders (optional):", 0, 16, 180 + d, 400, 20);
+    g_dlc_box = add(L"LISTBOX", L"", WS_VSCROLL | LBS_NOSEL, 16, 202 + d, 610, 62, 0, WS_EX_CLIENTEDGE);
+    g_add_btn = add(L"BUTTON", L"Add DLC folder...", tab, 16, 270 + d, 200, 30, ID_ADD_DLC);
+    g_clear_btn = add(L"BUTTON", L"Clear list", tab, 226, 270 + d, 120, 30, ID_CLEAR_DLC);
+    g_dlc_status = add(L"STATIC", L"", 0, 16, 306 + d, 610, 36);
+
+    add(L"STATIC", L"Saved games from an older version in another folder, or from an Xbox (optional):", 0, 16, 348 + d, 610, 20);
+    g_saves_box = add(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL, 16, 370 + d, 400, 24, 0, WS_EX_CLIENTEDGE);
+    g_saves_btn = add(L"BUTTON", L"Choose saves folder...", tab, 426, 367 + d, 200, 30, ID_SAVES);
+    g_saves_status = add(L"STATIC", L"", 0, 16, 402 + d, 610, 36);
+
+    add(L"STATIC", L"The game is copied to:", 0, 16, 444 + d, 400, 20);
+    add(L"EDIT", g_home.c_str(), ES_READONLY | ES_AUTOHSCROLL, 16, 466 + d, 610, 24, 0, WS_EX_CLIENTEDGE);
+    g_status = add(L"STATIC", L"", 0, 16, 502 + d, 610, 36);
+    g_bar = add(PROGRESS_CLASSW, L"", PBS_SMOOTH, 16, 542 + d, 480, 24);
     SendMessageW(g_bar, PBM_SETRANGE32, 0, 1000);
-    g_install = add(L"BUTTON", L"Install", tab | BS_DEFPUSHBUTTON, 506, 441, 120, 34, ID_INSTALL);
+    g_install = add(L"BUTTON", L"Install", tab | BS_DEFPUSHBUTTON, 506, 537 + d, 120, 34, ID_INSTALL);
     update_controls();
 }
 
@@ -493,28 +699,53 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!p.empty()) check_source(p);
             break;
         }
+        case ID_ISO2: {
+            std::wstring p = pick_iso();
+            if (!p.empty()) check_source2(p);
+            break;
+        }
+        case ID_FOLDER2: {
+            std::wstring p = pick_folder(L"Choose the folder that holds your other disc's default.xbe");
+            if (!p.empty()) check_source2(p);
+            break;
+        }
+        case ID_CLEAR2:
+            ++g_source2_check;                  // an answer still on its way no longer counts
+            g_source2_ok = g_source2_checking = false;
+            g_source2 = Source();
+            g_source2_text.clear();
+            SetWindowTextW(g_source2_box, L"");
+            show_second_status();
+            update_controls();
+            break;
         case ID_ADD_DLC: {
             std::wstring p = pick_folder(L"Choose a DLC folder, or the folder that holds several");
             if (!p.empty()) { g_dlc_folders.push_back(p); check_dlc(); }
             break;
         }
         case ID_CLEAR_DLC: g_dlc_folders.clear(); check_dlc(); break;
+        case ID_SAVES: {
+            std::wstring p = pick_folder(L"Choose the older version's folder, or the 5345000f folder copied from an Xbox's E:\\UDATA");
+            if (!p.empty()) choose_saves(p, true);
+            break;
+        }
         case ID_INSTALL:
             g_copying = true;
             g_cancel = false;
             update_controls();
             SendMessageW(g_bar, PBM_SETPOS, 0, 0);
             SetWindowTextW(g_status, L"Copying the game files. This takes a few minutes.");
-            std::thread(copy_everything, g_source, g_packs).detach();
+            std::thread(copy_everything, g_source, g_source2_ok ? g_source2 : Source(), g_packs, g_saves_ok ? g_old_user : fs::path()).detach();
             break;
         }
         return 0;
     case WM_CTLCOLORSTATIC: {
         HWND c = (HWND)lp;
-        if (c != g_source_status && c != g_dlc_status) break;
+        if (c != g_source_status && c != g_dlc_status && c != g_saves_status && c != g_source2_status) break;
         wchar_t text[16] = L"";
         GetWindowTextW(c, text, 16);
-        const bool ok = c == g_source_status ? g_source_ok : !g_packs.empty();
+        const bool ok = c == g_source_status ? g_source_ok : c == g_saves_status ? g_saves_ok :
+                        c == g_source2_status ? g_source2_ok && !same_release_twice() : !g_packs.empty();
         const bool checking = !wcsncmp(text, L"Checking", 8);
         SetTextColor((HDC)wp, checking ? RGB(90, 90, 90) : ok ? RGB(0, 120, 0) : RGB(190, 0, 0));
         SetBkMode((HDC)wp, TRANSPARENT);
@@ -524,12 +755,38 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         auto* r = (Checked*)lp;
         if (r->id == g_source_check) {
             g_source_ok = r->problem.empty();
+            std::error_code ec;
+            if (g_source_ok && g_adding && fs::exists(g_home / (r->source.europe ? L"data_eu" : L"data") / L"default.xbe", ec)) {
+                g_source_ok = false;
+                r->problem = r->source.europe ? L"The European release is already installed. Choose your USA Xbox disc."
+                                              : L"The USA release is already installed. Choose your European Xbox disc.";
+            }
             wchar_t good[96];
-            std::swprintf(good, 96, L"Good: this is the USA Xbox release (%.1f GB).", (double)r->source.size / (1 << 30));
+            std::swprintf(good, 96, r->source.europe ? L"Good: this is the European Xbox release, with five languages (%.1f GB)."
+                                                    : L"Good: this is the USA Xbox release (%.1f GB).", (double)r->source.size / (1 << 30));
             SetWindowTextW(g_source_status, g_source_ok ? good : r->problem.c_str());
             if (g_source_ok) g_source = std::move(r->source);
+            // The game files of an older install were chosen: its saved games are right beside them.
+            if (g_source_ok && !g_source.iso && !g_saves_ok) choose_saves(g_source.path, false);
             g_source_checking = false;
             InvalidateRect(g_source_status, nullptr, TRUE);
+            show_second_status();
+            update_controls();
+        }
+        delete r;
+        return 0;
+    }
+    case WM_SOURCE2_CHECKED: {
+        auto* r = (Checked*)lp;
+        if (r->id == g_source2_check) {
+            g_source2_ok = r->problem.empty();
+            wchar_t good[96];
+            std::swprintf(good, 96, r->source.europe ? L"Good: this is the European Xbox release, with five languages (%.1f GB)."
+                                                    : L"Good: this is the USA Xbox release (%.1f GB).", (double)r->source.size / (1 << 30));
+            g_source2_text = g_source2_ok ? good : r->problem;
+            g_source2 = g_source2_ok ? std::move(r->source) : Source();
+            g_source2_checking = false;
+            show_second_status();
             update_controls();
         }
         delete r;
@@ -563,6 +820,14 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_FINISHED:
         g_copying = false;
         if (wp) {
+            if (g_saves_failed)
+                MessageBoxW(h, L"The game is installed, but the saved games from the older version couldn't all be copied.\n\n"
+                            L"You can copy them by hand: put the old userdata folder's contents into the userdata folder "
+                            L"beside TJE3.exe.", kTitle, MB_OK | MB_ICONWARNING);
+            else if (g_adding)
+                MessageBoxW(h, g_source.europe ? L"The European disc is added.\n\nIts five languages are under Options > Settings > Language."
+                                               : L"The USA disc is added.\n\nIts English is under Options > Settings > Language.",
+                            kTitle, MB_OK | MB_ICONINFORMATION);
             DestroyWindow(h);
             return 0;
         }
@@ -590,7 +855,11 @@ bool windows_import_game(const std::string& from) {
     wchar_t exe[MAX_PATH * 2];
     GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
     g_home = fs::path(exe).parent_path();
-    hle_log("[import] no game files yet: starting setup");
+    {
+        std::error_code ec;
+        g_adding = fs::exists(g_home / L"data" / L"default.xbe", ec) || fs::exists(g_home / L"data_eu" / L"default.xbe", ec);
+    }
+    hle_log(g_adding ? "[import] adding another disc" : "[import] no game files yet: starting setup");
     if (!from.empty()) {                        // --import: no questions and no window
         Source source;
         const std::wstring problem = inspect_source(fs::path(from), source);
@@ -599,7 +868,7 @@ bool windows_import_game(const std::string& from) {
             return false;
         }
         std::map<uint32_t, fs::path> packs;
-        copy_everything(source, packs);
+        copy_everything(source, Source(), packs, source.iso ? fs::path() : find_userdata(source.path));     // an older install's files: its saves too
         hle_log("[import] %s", g_done ? "done" : "failed");
         return g_done;
     }
@@ -620,14 +889,27 @@ bool windows_import_game(const std::string& from) {
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"tje3setup";
     RegisterClassW(&wc);
-    RECT r{0, 0, 642, 490};
+    RECT r{0, 0, 642, 586 + (second_disc_row() ? kSecondRow : 0)};
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&r, style, FALSE);
     g_win = CreateWindowExW(0, wc.lpszClassName, kTitle, style, CW_USEDEFAULT, CW_USEDEFAULT,
                             r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     if (!g_win) return false;
     build_ui();
-    ShowWindow(g_win, SW_SHOW);
+    {   // For tests: TJE_WINDOW_AT=x,y shows the window there without making it active, and
+        // TJE_SETUP_SOURCE / TJE_SETUP_SOURCE2 / TJE_SETUP_SAVES choose the copies of the game and a saves folder as the buttons would.
+        wchar_t v[MAX_PATH * 2];
+        int ax = 0, ay = 0;
+        if (GetEnvironmentVariableW(L"TJE_WINDOW_AT", v, 32) && std::swscanf(v, L"%d,%d", &ax, &ay) == 2) {
+            SetWindowPos(g_win, nullptr, ax, ay, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(g_win, SW_SHOWNOACTIVATE);
+        } else {
+            ShowWindow(g_win, SW_SHOW);
+        }
+        if (GetEnvironmentVariableW(L"TJE_SETUP_SOURCE", v, MAX_PATH * 2)) check_source(v);
+        if (g_source2_box && GetEnvironmentVariableW(L"TJE_SETUP_SOURCE2", v, MAX_PATH * 2)) check_source2(v);
+        if (GetEnvironmentVariableW(L"TJE_SETUP_SAVES", v, MAX_PATH * 2)) choose_saves(v, true);
+    }
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(g_win, &msg)) {
@@ -639,6 +921,22 @@ bool windows_import_game(const std::string& from) {
     g_win = nullptr;
     hle_log("[import] %s", g_done ? "done" : "closed before the game was copied");
     return g_done;
+}
+
+void windows_add_disc() {
+    SetEnvironmentVariableW(L"TJE_ADD_DISC", L"1");
+    restart_program();
+}
+
+void restart_program() {
+    SetEnvironmentVariableW(L"TJE_INPUT", nullptr);        // a test's scripted buttons are for one run
+    std::wstring cmd = GetCommandLineW();
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    TerminateProcess(GetCurrentProcess(), 0);
 }
 
 void windows_add_dlc(const std::string& dlc_root) {

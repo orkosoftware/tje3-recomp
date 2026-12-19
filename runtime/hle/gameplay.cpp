@@ -4,6 +4,7 @@
 
 #include "../guest.h"
 #include "../settings.h"
+#include "../language.h"
 
 namespace tje {
 
@@ -236,7 +237,7 @@ void wrap_00013f60(Cpu* c) {
     if (!s || !setting_bool("loading_screens_full")) return;
     const uint32_t options = R32(s + 0x2c);
     if (options & 1) {                                  // already stays: only make sure it has a text
-        if (!g_mem[s + 0x130]) std::memcpy(g_mem + s + 0x130, "Press Start to Continue", 24);
+        if (!g_mem[s + 0x130]) std::snprintf((char*)g_mem + s + 0x130, 64, "%s", tr("Press Start to Continue"));
         return;
     }
     // A screen that used to go by itself shows its one text the whole time, and for most that text
@@ -245,7 +246,7 @@ void wrap_00013f60(Cpu* c) {
     hle_log("[gameplay] loading screen '%s' plays to its end or until Start (its text was '%s')", (const char*)g_mem + s + 0x30,
             (const char*)g_mem + s + 0x130);
     W32(s + 0x2c, options | 1);
-    std::memcpy(g_mem + s + 0x130, "Press Start to Continue", 24);
+    std::snprintf((char*)g_mem + s + 0x130, 64, "%s", tr("Press Start to Continue"));
 }
 
 // "No Risky Presents" cheat. A risky present is an ordinary one with a mark on it (0x100 in the

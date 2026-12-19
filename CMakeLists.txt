@@ -28,11 +28,15 @@ add_executable(tje3
     runtime/trace.cpp
     runtime/sched.cpp
     runtime/settings.cpp
+    runtime/language.cpp
     runtime/audio_out.cpp
     ${HLE_SOURCES}
     ${GPU_SOURCES}
     "${LIFTED_DIR}/hle_libs_generated.cpp"
     ${LIFTED_SOURCES})
+# Which program this build is translated from: 0 US, then the European disc's five (runtime/language.h).
+set(TJE_LANG 0 CACHE STRING "Language of the lifted program")
+target_compile_definitions(tje3 PRIVATE TJE_LANG=${TJE_LANG})
 target_include_directories(tje3 PRIVATE runtime "${LIFTED_DIR}" "${VULKAN_INCLUDE_DIR}")
 # Generated code: quiet, and moderately optimised to keep build times short.
 set_source_files_properties(${LIFTED_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-w")

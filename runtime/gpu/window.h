@@ -31,6 +31,8 @@ bool windows_import_game(const std::string& from);
 // Asks for a folder of downloadable content, copies the packs in it to dlc_root, says what it
 // found, and offers to restart the game, which it needs to use them.
 void windows_add_dlc(const std::string& dlc_root);
+void windows_add_disc();                               // from the Language page: the program starts again in setup, for the disc not yet installed
+void restart_program();                                // Windows: starts the program again as it was started; this one ends
 #endif
 
 #ifdef __ANDROID__
@@ -49,8 +51,10 @@ bool android_show_pixels(const uint8_t* rgba, uint32_t w, uint32_t h);
 void* android_activity();               // the ANativeActivity
 bool android_take_tap(float* x, float* y);      // a finished touch, in screen pixels
 void android_finish();                  // closes the app the way Android expects; does not return
+void android_restart();                 // android_import.cpp: starts the app again; does not return
 uint32_t android_take_pressed();        // KEY_* bits pressed since the last call
 bool android_import_game(const std::string& files);     // android_import.cpp: first-launch setup from the player's disc
+void android_add_disc(const std::string& user_root);    // from the Language page: the player's other disc is found and copied in
 void android_add_dlc(const std::string& dlc_root);      // the player picks a folder of content packs, from the game's menu
 #endif
 

@@ -155,7 +155,14 @@ bool window_create(int width, int height, bool fullscreen, const char* title, Na
             if (small_icon) SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)small_icon);
             if (fullscreen) set_fullscreen(h, true);
             // TJE_WINDOW_HIDDEN: for tests of the graphics path that must not put a window on screen.
-            if (!GetEnvironmentVariableA("TJE_WINDOW_HIDDEN", nullptr, 0)) {
+            // TJE_WINDOW_AT=x,y: the window is shown there and not made the active one. For taking
+            // pictures of the real window, frame and all, somewhere off the screen.
+            char at[32] = "";
+            int ax = 0, ay = 0;
+            if (GetEnvironmentVariableA("TJE_WINDOW_AT", at, sizeof at) && std::sscanf(at, "%d,%d", &ax, &ay) == 2) {
+                SetWindowPos(h, nullptr, ax, ay, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+            } else if (!GetEnvironmentVariableA("TJE_WINDOW_HIDDEN", nullptr, 0)) {
                 ShowWindow(h, SW_SHOW);
                 SetForegroundWindow(h);
             }

@@ -75,6 +75,7 @@ int kernel_dlc_installed() {
     return packs;
 }
 const std::string& kernel_dlc_root() { return g_dlc_root; }
+const std::string& kernel_user_root() { return g_user_root; }
 static void stamp_content_header(uint8_t* header);
 static bool is_read_only(const std::string& p) {
     return p.rfind(g_data_root, 0) == 0 || (!g_dlc_root.empty() && p.rfind(g_dlc_root, 0) == 0);
@@ -1530,6 +1531,57 @@ static void hmac_sha1(const void* k, uint32_t kl, const void* d1, uint32_t l1, c
     o.final(out);
 }
 
+// Saved games copied from a real Xbox. Each file of a save starts with a 20-byte signature of the
+// rest, keyed by a value a console works out from keys of its own; here that key is all zeros, so
+// the game refuses an Xbox's files ("damaged"). Called when the program starts: every save file
+// whose signature isn't ours is signed again with our key. Whether the file is sound is left to the
+// game, as it always was. The untouched originals are kept in <user>/xbox_saves/<save>, for a
+// player who wants to take them back to a console.
+int kernel_adopt_xbox_saves(int* failed) {
+    int saves = 0;
+    if (failed) *failed = 0;
+    const fs::path root = fs::path(g_user_root) / "E" / "UDATA" / "5345000f";
+    std::error_code ec;
+    for (fs::directory_iterator save(root, ec), end; !ec && save != end; save.increment(ec)) {
+        std::error_code e2;
+        if (!save->is_directory(e2)) continue;
+        int adopted = 0, refused = 0;
+        for (fs::recursive_directory_iterator it(save->path(), e2), e; !e2 && it != e; it.increment(e2)) {
+            std::error_code e3;
+            // Signed files are the ones in a save's folders; beside those sit its name and picture.
+            if (!it->is_regular_file(e3) || it.depth() < 1 || it->path().filename() == kSaveExtra) continue;
+            const uint64_t size = it->file_size(e3);
+            if (e3 || size < 20 || size > (64u << 20)) continue;
+            std::vector<uint8_t> data((size_t)size);
+            FILE* f = std::fopen(it->path().string().c_str(), "rb");
+            const bool read = f && std::fread(data.data(), 1, data.size(), f) == data.size();
+            if (f) std::fclose(f);
+            if (!read) continue;
+            static const uint8_t key[16] = {};
+            uint8_t ours[20];
+            hmac_sha1(key, 16, data.data() + 20, (uint32_t)(data.size() - 20), nullptr, 0, ours);
+            if (!std::memcmp(ours, data.data(), 20)) continue;
+            if (!adopted) {             // the first of this save: keep the originals
+                const fs::path keep = fs::path(g_user_root) / "xbox_saves" / save->path().filename();
+                fs::create_directories(keep.parent_path(), e3);
+                if (!fs::exists(keep, e3)) fs::copy(save->path(), keep, fs::copy_options::recursive, e3);
+            }
+            if ((f = std::fopen(it->path().string().c_str(), "r+b"))) {
+                const bool ok = std::fwrite(ours, 1, 20, f) == 20;
+                std::fclose(f);
+                ok ? adopted++ : refused++;
+            } else {
+                refused++;
+            }
+        }
+        if (adopted) hle_log("[save] %s: %d files from an Xbox signed for this program", save->path().filename().string().c_str(), adopted);
+        if (refused) hle_log("[save] %s: %d files from an Xbox could not be written", save->path().filename().string().c_str(), refused);
+        if (refused) { if (failed) ++*failed; }
+        else if (adopted) saves++;
+    }
+    return saves;
+}
+
 // Installing a pack stamped its header with flag 1 and a signature keyed to the
 // console and title. Packs as served by Xbox Live have neither. Done on the bytes
 // the game reads, not on the file; its hash checks of the pack still apply.
@@ -1632,7 +1684,7 @@ int kernel_install(uint32_t thunk_table) {
     for (uint32_t slot = thunk_table; R32(slot); slot += 4) {
         uint32_t ordinal = R32(slot) & 0x7fffffff;
         const char* name = nullptr;
-        for (auto& imp : kKernelImports) if (imp.slot == slot) name = imp.name;
+        for (auto& imp : kKernelImports) if (imp.ordinal == ordinal) name = imp.name;
         if (!name) { hle_log("[kernel] slot %08x (ordinal %u) has no name", slot, ordinal); missing++; continue; }
         uint32_t d = data_export(name);
         if (d) { W32(slot, d); continue; }

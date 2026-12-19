@@ -178,6 +178,7 @@ struct Tex {
     Image img;
     bool cube = false;
     uint64_t hash = 0, checked = 0, used = 0;   // checked: g_epoch; used: g_serial
+    uint64_t uploaded = 0;                      // g_serial of the last upload
     uint32_t levels = 1;
 };
 std::unordered_map<uint64_t, Tex> g_textures;
@@ -1052,6 +1053,9 @@ Tex* get_texture(const TextureRef& t) {
     }
     // (Re)upload. An image already used by this frame's commands is retired and replaced.
     Frame& f = g_frames[g_fi];
+    // A picture that keeps changing (a movie frame, an animated surface) is not one to dump over and over.
+    const bool settled = !e.img.image || g_serial - e.uploaded > 300;
+    e.uploaded = g_serial;
     if (e.img.image) {
         Image old = e.img;
         f.garbage.push_back([old]() mutable { destroy_image(old); });
@@ -1062,6 +1066,8 @@ Tex* get_texture(const TextureRef& t) {
     if (!decode_texture(t, src, pal, rgba, levels)) {
         static uint32_t warned[256];
         if (!warned[t.format & 0xff]++) hle_log("[gpu] texture format %02x not supported", t.format);
+    } else if (settled && texture_dumping()) {
+        texture_dump(t, h, rgba, levels);
     }
     if (!make_image(t.width, t.height, t.levels, t.cube, VK_FORMAT_R8G8B8A8_UNORM,
                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, e.img))
@@ -1358,7 +1364,7 @@ bool init(const Options& o) {
     }
     if (const char* e = std::getenv("TJE_GPU_STATS")) {
         g_stats_every = (uint32_t)std::atoi(e);
-        if (g_stats_every && !make_buffer((VkDeviceSize)kSurfaceW * kSurfaceH * g_opt.scale * g_opt.scale * 4,
+        if (g_stats_every && !make_buffer((VkDeviceSize)kSurfaceW * kSurfaceH * g_opt.scale * g_opt.scale * 4 * 3,   // room for a widescreen picture
                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, g_readback))
             g_stats_every = 0;
     }
@@ -2298,6 +2304,15 @@ void present() {
             if (p[2] == 0 && p[1] == 0 && p[0] == 255) blue++;
             uint32_t q = (p[2] >> 3) << 10 | (p[1] >> 3) << 5 | p[0] >> 3;
             if (!seen[q]) { seen[q] = 1; colours++; }
+        }
+        if (const char* shot = std::getenv("TJE_GPU_SHOT")) {       // the picture as the game drew it, to <shot><frame>.ppm
+            char name[512];
+            std::snprintf(name, sizeof name, "%s%u.ppm", shot, frame_no);
+            if (FILE* out = std::fopen(name, "wb")) {
+                std::fprintf(out, "P6\n%u %u\n255\n", back->img.w, back->img.h);
+                for (uint64_t i = 0; i < n; i++) { const uint8_t* p = px + i * 4; const uint8_t rgb[3] = {p[2], p[1], p[0]}; std::fwrite(rgb, 1, 3, out); }
+                std::fclose(out);
+            }
         }
         if (const char* reg = std::getenv("TJE_GPU_REGION")) {      // x,y,w,h in Xbox pixels: mean colour there
             int rx = 0, ry = 0, rw = 0, rh = 0;

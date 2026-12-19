@@ -22,7 +22,7 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 API = 28
 ICON_ENTRY = "res/drawable-nodpi-v4/icon_image.png"
-RUNTIME_SOURCES = ("main", "runtime", "kernel", "trace", "sched", "settings", "audio_out")
+RUNTIME_SOURCES = ("main", "runtime", "kernel", "trace", "sched", "settings", "language", "audio_out")
 
 
 class BuildError(Exception):
@@ -47,8 +47,11 @@ def ndk_bin(ndk):
     return os.path.join(ndk, "toolchains", "llvm", "prebuilt", "windows-x86_64", "bin")
 
 
-def compile_library(ndk, lifted, root, includes, shaderc_libs, out_dir, progress=None, extra_flags=()):
-    """Compiles the game for 64-bit ARM; returns the path of libtje3.so."""
+def compile_library(ndk, lifted, root, includes, shaderc_libs, out_dir, progress=None, extra_flags=(), programs=None):
+    """Compiles the game for 64-bit ARM; returns the path of libtje3.so.
+    programs: [(name, runtime folder, lifted folder)] builds the game from each of those programs into
+    the one library, each in a namespace of its own (see tools/recomp/build_all.py); the order is
+    that of runtime/language.h. Without it the game is built from the US program alone."""
     tools = ndk_bin(ndk)
     cxx, cc = os.path.join(tools, "clang++.exe"), os.path.join(tools, "clang.exe")
     glue = os.path.join(ndk, "sources", "android", "native_app_glue")
@@ -56,22 +59,30 @@ def compile_library(ndk, lifted, root, includes, shaderc_libs, out_dir, progress
     os.makedirs(objects_dir, exist_ok=True)
     runtime = os.path.join(root, "runtime")
     target = f"--target=aarch64-linux-android{API}"
-    flags = [target, "-c", "-fPIC", "-O2", "-DNDEBUG", "-fsigned-char", "-I", runtime, "-I", lifted, "-I", glue]
+    flags = [target, "-c", "-fPIC", "-O2", "-DNDEBUG", "-fsigned-char", "-I", glue]
     for inc in includes:
         flags += ["-I", inc]
     flags += list(extra_flags)
-    sources = [(os.path.join(runtime, n + ".cpp"), []) for n in RUNTIME_SOURCES]
-    sources += [(f, []) for f in glob.glob(os.path.join(runtime, "hle", "*.cpp"))]
-    sources += [(f, []) for f in glob.glob(os.path.join(runtime, "gpu", "*.cpp"))]
-    sources.append((os.path.join(lifted, "hle_libs_generated.cpp"), []))
-    sources += [(f, ["-w"]) for f in glob.glob(os.path.join(lifted, "lifted_*.cpp"))]
-    headers = max(os.path.getmtime(f) for f in glob.glob(os.path.join(runtime, "**", "*.h"), recursive=True))
     jobs, objects = [], []
-    for i, (src, extra) in enumerate(sources):
-        obj = os.path.join(objects_dir, f"o{i:03d}.o")
+    for index, (name, program_runtime, program_lifted) in enumerate(programs or [("", runtime, lifted)]):
+        own = ["-I", program_runtime, "-I", program_lifted]
+        if programs:
+            own += [f"-Dtje=tje_{name}", f"-DTJE_LANG={index}", f"-DTJE_ENTRY=tje_entry_{name}"]
+        sources = [(os.path.join(program_runtime, n + ".cpp"), []) for n in RUNTIME_SOURCES]
+        sources += [(f, []) for f in sorted(glob.glob(os.path.join(program_runtime, "hle", "*.cpp")))]
+        sources += [(f, []) for f in sorted(glob.glob(os.path.join(program_runtime, "gpu", "*.cpp")))]
+        sources.append((os.path.join(program_lifted, "hle_libs_generated.cpp"), []))
+        sources += [(f, ["-w"]) for f in sorted(glob.glob(os.path.join(program_lifted, "lifted_*.cpp")))]
+        headers = max(os.path.getmtime(f) for f in glob.glob(os.path.join(program_runtime, "**", "*.h"), recursive=True))
+        for i, (src, extra) in enumerate(sources):
+            obj = os.path.join(objects_dir, f"{name}o{i:03d}.o")
+            objects.append(obj)
+            if not (os.path.exists(obj) and os.path.getmtime(obj) > max(os.path.getmtime(src), headers)):
+                jobs.append([cxx, "-std=gnu++17"] + own + flags + extra + [src, "-o", obj])
+    if programs:                                   # the start of the app, once: it picks the program to run
+        obj = os.path.join(objects_dir, "all_languages.o")
         objects.append(obj)
-        if not (os.path.exists(obj) and os.path.getmtime(obj) > max(os.path.getmtime(src), headers)):
-            jobs.append([cxx, "-std=gnu++17"] + flags + extra + [src, "-o", obj])
+        jobs.append([cxx, "-std=gnu++17"] + flags + [os.path.join(runtime, "multi", "all_languages.cpp"), "-o", obj])
     glue_obj = os.path.join(objects_dir, "glue.o")
     jobs.append([cc] + flags + ["-w", os.path.join(glue, "android_native_app_glue.c"), "-o", glue_obj])
     objects.append(glue_obj)

@@ -17,11 +17,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include "../gpu/gpu.h"
 #include "../gpu/window.h"
 #include "../guest.h"
 #include "../settings.h"
+#include "../language.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -31,9 +34,11 @@ namespace tje {
 
 extern FILE* g_log;
 void input_stop_rumble();          // input.cpp
+void input_script_at_menu();
 
 int kernel_dlc_installed();
 const std::string& kernel_dlc_root();
+const std::string& kernel_user_root();
 
 namespace {
 
@@ -43,6 +48,7 @@ const uint32_t kPlayerOptionsLabel = 0x1d04e8;  // "Player Options", its last
 const uint32_t kMainMenuPage = 1, kOptionsPage = 5;
 const uint32_t kMenuItem = 0x40, kMenuPage = 0x80;      // menu: selected item, page shown
 const uint32_t kOptionsCursor = 0x98;                   // menu: selected row of the Options page
+const uint32_t kMenuTop = 0x8c;                         // menu: how far down its first row is; each row is 64 below the last
 const uint32_t kItemLabel = 0x54, kItemTextX = 0xd4;    // item: its text, and where the text starts
 const uint32_t kFontGlobal = 0x23c658;
 const uint32_t kSelectReturn = 0x57aac;         // where the menu's "A pressed" code calls its sound
@@ -85,7 +91,7 @@ const Row kLookRows[] = {
     {"master_volume", "Volume", kVolume, 5, true},
     {"shadow_enhance", "Shadow Overlap", kShadow, 4, true},
 };
-// A main menu page shows five rows at a time and scrolls when it has more.
+// A main menu page shows six rows at a time and scrolls when it has more.
 const Choice kLoading[] = {{1, "Full"}, {0, "Original"}};
 const Row kGameplayRows[] = {
     {"bucks_limit", "Max Bucks", kBucks, 2},
@@ -116,10 +122,14 @@ const Group kGroups[] = {
 };
 const int kGroupCount = (int)(sizeof kGroups / sizeof kGroups[0]);
 const int kMainGroupCount = 5;                  // the main menu lists them all
+const int kLanguagePage = 101;      // as a page number: the list of languages, after those in the main menu
 const int kPauseGroups[] = {0, 1, 2, 3, 4};     // and so does the pause menu
 const int kPauseGroupCount = 5;
 const int kMaxRows = 12;             // the most options on a page
-const int kShownRows = 5;           // how many of them the main menu shows at once
+const int kShownRows = 6;           // how many of them the main menu shows at once
+// The game's own pages have four rows and a fifth still fits below them. A sixth fits when the rows
+// start higher and sit a little closer together, so six-row pages are laid out that way.
+const int kSixRowsUp = 47, kSixRowsApart = 60;
 const int kDlcPage = 100;           // as a page number: the "Add DLC Content" page
 #if defined(_WIN32) || defined(__ANDROID__)
 const int kDlcRows = 1;             // "Choose DLC Folder"
@@ -130,15 +140,57 @@ const int kDlcPacks = 5;
 
 // The Options entry that opens that page: it says how many packs are installed once any is.
 const char* dlc_entry_text() {
-    static char text[32];
+    static char text[64];
     const int n = kernel_dlc_installed();
-    if (n <= 0) std::snprintf(text, sizeof text, "%s", kAddDlcText);
-    else std::snprintf(text, sizeof text, "%d/%d DLC Installed", n, kDlcPacks);
+    if (n <= 0) std::snprintf(text, sizeof text, "%s", tr(kAddDlcText));
+    else std::snprintf(text, sizeof text, tr("%d/%d DLC Installed"), n, kDlcPacks);
     return text;
 }
-bool is_dlc_entry(const char* label) {
-    const size_t n = std::strlen(label);
-    return !std::strcmp(label, kAddDlcText) || (n >= 13 && !std::strcmp(label + n - 13, "DLC Installed"));
+bool is_dlc_entry(const char* label) { return !std::strcmp(label, dlc_entry_text()); }
+
+// The languages the player's discs give (the US disc one, the European disc five), when the program
+// holds more than one: all_languages.cpp says which are installed and which is running. Choosing
+// another starts the program again in it, so the list is offered in the main menu only.
+struct Languages {
+    std::vector<std::string> ids;
+    int current = 0;
+    bool can_add = false;           // one of the two discs is not installed: the page ends with a row that adds it
+    Languages() {
+#if defined(_WIN32) || defined(__ANDROID__)
+        const char* all = std::getenv("TJE_LANGUAGES");
+        const char* now = std::getenv("TJE_LANGUAGE");
+        for (const char* p = all; p && *p;) {
+            const char* comma = std::strchr(p, ',');
+            ids.emplace_back(p, comma ? (size_t)(comma - p) : std::strlen(p));
+            if (now && ids.back() == now) current = (int)ids.size() - 1;
+            p = comma ? comma + 1 : nullptr;
+        }
+#endif
+        can_add = !ids.empty() && ids.size() < 6;
+        if (ids.size() < 2 && !can_add) ids.clear();
+    }
+};
+const Languages& languages() {
+    static const Languages l;
+    return l;
+}
+int main_rows() { return kMainGroupCount + (languages().ids.empty() ? 0 : 1); }
+
+void choose_language(int row) {
+    const Languages& l = languages();
+    if (row < 0 || row >= (int)l.ids.size() || row == l.current) return;
+    if (FILE* f = std::fopen((kernel_user_root() + "/language.txt").c_str(), "w")) {
+        std::fprintf(f, "%s\n", l.ids[row].c_str());
+        std::fclose(f);
+    }
+    hle_log("[menu] language: %s chosen; starting again", l.ids[row].c_str());
+    input_stop_rumble();
+    std::fflush(g_log);
+#ifdef _WIN32
+    gpu::restart_program();
+#elif defined(__ANDROID__)
+    gpu::android_restart();
+#endif
 }
 
 enum class Page { None, Opening, Shown };
@@ -157,15 +209,15 @@ int cheats_on() {
     return on;
 }
 const char* group_title(int g) {
-    static char text[32];
-    if (kGroups[g].rows != kCheatRows) return kGroups[g].title;
+    static char text[64];
+    if (kGroups[g].rows != kCheatRows) return tr(kGroups[g].title);
     const int on = cheats_on();
-    if (!on) return kGroups[g].title;
-    std::snprintf(text, sizeof text, "%s (%d On)", kGroups[g].title, on);
+    if (!on) return tr(kGroups[g].title);
+    std::snprintf(text, sizeof text, tr("%s (%d On)"), tr(kGroups[g].title), on);
     return text;
 }
 
-int page_rows() { return g_group == kDlcPage ? kDlcRows : g_group < 0 ? kMainGroupCount : g_pick >= 0 ? kGroups[g_group].rows[g_pick].count : kGroups[g_group].count; }
+int page_rows() { return g_group == kDlcPage ? kDlcRows : g_group == kLanguagePage ? (int)languages().ids.size() + languages().can_add : g_group < 0 ? main_rows() : g_pick >= 0 ? kGroups[g_group].rows[g_pick].count : kGroups[g_group].count; }
 
 int shown_rows() { return std::min(page_rows(), kShownRows); }
 // Scrolls the page so that a row is on the screen, with a row after it in view when there is one;
@@ -188,16 +240,20 @@ uint32_t row_label(int row) {
     static const uint32_t buf = guest_alloc(kMaxRows * 128);
     char* p = gptr(buf + row * 128);
     if (g_group == kDlcPage) {
-        std::snprintf(p, 127, "%s", kernel_dlc_installed() >= kDlcPacks ? "All DLC Installed" : "Choose DLC Folder");
+        std::snprintf(p, 127, "%s", tr(kernel_dlc_installed() >= kDlcPacks ? "All DLC Installed" : "Choose DLC Folder"));
     }
-    else if (g_group < 0) std::snprintf(p, 127, "%s", group_title(row));
-    else if (g_pick >= 0) std::snprintf(p, 127, "%s", kGroups[g_group].rows[g_pick].choices[row].name);
+    else if (g_group == kLanguagePage && row >= (int)languages().ids.size())      // the US disc alone gives one language
+        std::snprintf(p, 127, "%s", tr(languages().ids.size() == 1 ? "Add European Disc" : "Add USA Disc"));
+    else if (g_group == kLanguagePage) std::snprintf(p, 127, "%s", language_name(languages().ids[row].c_str()));
+    else if (g_group < 0) std::snprintf(p, 127, "%s", row < kMainGroupCount ? group_title(row) : tr("Language"));
+    else if (g_pick >= 0) std::snprintf(p, 127, "%s", tr(kGroups[g_group].rows[g_pick].choices[row].name));
     else {
         const Row& r = kGroups[g_group].rows[row];
         const int i = choice_index(r);
-        if (r.list) std::snprintf(p, 127, "%s", r.title);
-        else if (i >= 0) std::snprintf(p, 127, "%s: %s", r.title, r.choices[i].name);
-        else std::snprintf(p, 127, "%s: Custom (%d)", r.title, setting_int(r.key));
+        char custom[48];
+        std::snprintf(custom, sizeof custom, tr("Custom (%d)"), setting_int(r.key));
+        if (r.list) std::snprintf(p, 127, "%s", tr(r.title));
+        else std::snprintf(p, 127, "%s: %s", tr(r.title), i >= 0 ? tr(r.choices[i].name) : custom);
     }
     return buf + row * 128;
 }
@@ -360,7 +416,10 @@ void menu_update(Cpu* c) {
 // and frees them.
 const uint32_t kPauseUpdate = 0x70a90;
 const uint32_t kPauseTexts[] = {0x1d5d98, 0x1d5db8, 0x1d5dc8, 0x1d5dd8, 0x1d5de0};
-const char* const kPauseWas[] = {"Display Options", "Player Options", "Sound Options", "Quit", "Leave Game"};
+// The game's own words for those five, kept from before they are changed: its three option pages, "Quit"
+// and "Leave Game", in whichever language this program is.
+char g_pause_was[5][64];
+uint32_t g_pause_room[5];                       // how many characters each of the game's texts has room for
 const uint32_t kPauseChild = 0x40, kPauseA = 0x48, kPauseStick = 0x4c, kPauseRow = 0x60;
 const uint32_t kPanelFlags = 0x38, kPanelVtbl = 0x44;
 const uint32_t kListSelected = 0x40, kListChild = 0x60, kListRepeat = 0x6c, kListPlayer = 0x78, kListA = 0x7c;
@@ -369,10 +428,22 @@ const uint32_t kRowIndex = 0x50, kRowValue = 0xe0;
 const uint32_t kPanelUpdate = 0xfe900000;       // addresses of our own, for the panels' "update" and "draw" entries
 const uint32_t kPanelDraw = 0xfe900010;
 const uint32_t kGamePages[] = {0x73f10, 0x60220, 0x73af0};      // the game's Display, Player and Sound Options
-const char* const kGamePageNames[] = {"Display Options", "Player Options", "Sound Options"};
 const int kGamePageCount = 3;
 GuestFn g_pause_update = nullptr;
 bool g_pause_ready = false;
+
+// Writes one of the pause panel's row texts. A text longer than the game left room for loses its
+// last words (French's "leave game" is longer than the "player options" it takes the place of).
+void put_pause_text(int i, const char* text) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%s", text);
+    while (std::strlen(buf) > g_pause_room[i]) {
+        char* space = std::strrchr(buf, ' ');
+        if (space) *space = 0;
+        else buf[g_pause_room[i]] = 0;
+    }
+    std::strcpy(gptr(kPauseTexts[i]), buf);
+}
 
 uint32_t gcall(Cpu* c, uint32_t fn, uint32_t ecx, uint32_t edx, std::initializer_list<uint32_t> stack_args = {}) {
     const Cpu saved = *c;
@@ -387,12 +458,12 @@ uint32_t gcall(Cpu* c, uint32_t fn, uint32_t ecx, uint32_t edx, std::initializer
 void set_row_value(uint32_t row, const Row& r) {
     const int i = choice_index(r);
     char* p = gptr(row + kRowValue);
-    if (i >= 0) std::snprintf(p, 0x40, "%s", r.choices[i].name);
-    else std::snprintf(p, 0x40, "Custom (%d)", setting_int(r.key));
+    if (i >= 0) std::snprintf(p, 0x40, "%s", tr(r.choices[i].name));
+    else std::snprintf(p, 0x40, tr("Custom (%d)"), setting_int(r.key));
 }
 
 uint32_t make_panel(Cpu* c, uint32_t parent, uint32_t player, int kind) {
-    static const uint32_t settings_title = fixed_label(kSettingsText);
+    static const uint32_t settings_title = fixed_label(tr(kSettingsText));
     static uint32_t titles[kGroupCount] = {};
     static const uint32_t scratch = guest_alloc(128);
     static uint32_t vtbl = 0;
@@ -403,7 +474,7 @@ uint32_t make_panel(Cpu* c, uint32_t parent, uint32_t player, int kind) {
         for (int i = 0; i < 7; i++) W32(vtbl + 4 * i, fns[i]);
     }
     const bool list = kind < 0;
-    if (!list && !titles[kind]) titles[kind] = fixed_label(kGroups[kind].title);
+    if (!list && !titles[kind]) titles[kind] = fixed_label(tr(kGroups[kind].title));
     const uint32_t panel = gcall(c, 0x4cd50, 0x90, 0);
     if (!panel) return 0;
     std::memset(gptr(panel), 0, 0x90);
@@ -418,7 +489,7 @@ uint32_t make_panel(Cpu* c, uint32_t parent, uint32_t player, int kind) {
     const int rows = list ? kGamePageCount + kPauseGroupCount : kGroups[kind].count;
     uint32_t row = 0;
     for (int i = 0; i < rows; i++) {
-        const char* text = !list ? kGroups[kind].rows[i].title : i < kGamePageCount ? kGamePageNames[i] : group_title(kPauseGroups[i - kGamePageCount]);
+        const char* text = !list ? tr(kGroups[kind].rows[i].title) : i < kGamePageCount ? g_pause_was[i] : group_title(kPauseGroups[i - kGamePageCount]);
         std::snprintf(gptr(scratch), 127, "%s", text);
         row = gcall(c, 0x6f070, panel, row, {(uint32_t)i, list ? 0u : 2u, scratch, (uint32_t)i});
         if (!row) break;
@@ -491,7 +562,7 @@ void pause_update(Cpu* c) {
         const uint32_t level = gcall(c, 0x23450, 0, 0);
         leave = level && gcall(c, 0x27940, R32(level + 0xc), 0x2000000) != 0;
     }
-    std::strcpy(gptr(kPauseTexts[1]), leave ? "Leave Game" : "Quit");
+    put_pause_text(1, g_pause_was[leave ? 4 : 3]);
     int row = (int8_t)R8(panel + kPauseRow);
     if (row < 0 || row > 4) { row = row < 0 ? 0 : 4; W8(panel + kPauseRow, (uint8_t)row); }
     if (log_enabled("menu")) {
@@ -535,15 +606,27 @@ void menu_install() {
     // service that closed in 2010; starting it here just ended the game. The menu finds what to do by
     // comparing the chosen entry's text, so spoiling its copy of this text makes the entry do nothing.
     const uint32_t kDownloadCompare = 0x1d0448;
-    if (!std::strcmp(gptr(kDownloadCompare), "Download Content")) *gptr(kDownloadCompare) = 1;
+    if (*gptr(kDownloadCompare) && !std::strcmp(gptr(kDownloadCompare), gptr(kDownloadLabel))) *gptr(kDownloadCompare) = 1;
     g_menu_update = lookup(kMenuUpdate);
     if (g_menu_update) register_fn(kMenuUpdate, menu_update);
     g_pause_update = lookup(kPauseUpdate);
     g_pause_ready = g_pause_update != nullptr;
-    for (int i = 0; i < 5; i++) g_pause_ready &= !std::strcmp(gptr(kPauseTexts[i]), kPauseWas[i]);
+    // The five texts sit one after another. Anything else there means this is not the program these
+    // addresses were worked out for.
+    for (int i = 0; i < 5; i++) {
+        const char* was = gptr(kPauseTexts[i]);
+        const size_t n = strnlen(was, 64);
+        const uint32_t room = i < 4 ? kPauseTexts[i + 1] - kPauseTexts[i] : (uint32_t)((n + 4) & ~3u);
+        g_pause_ready &= n > 0 && n < 64 && n < room && room <= 64;
+        std::snprintf(g_pause_was[i], sizeof g_pause_was[i], "%s", n < 64 ? was : "");
+        g_pause_room[i] = room ? room - 1 : 0;
+    }
+#if TJE_LANG == 0
+    g_pause_ready = g_pause_ready && !std::strcmp(g_pause_was[0], "Display Options") && !std::strcmp(g_pause_was[4], "Leave Game");
+#endif
     if (g_pause_ready) {
-        std::strcpy(gptr(kPauseTexts[0]), kSettingsText);
-        std::strcpy(gptr(kPauseTexts[1]), "Quit");
+        put_pause_text(0, tr(kSettingsText));
+        put_pause_text(1, g_pause_was[3]);
         for (int i = 2; i < 5; i++) *gptr(kPauseTexts[i]) = 0;
         register_fn(kPauseUpdate, pause_update);
         register_fn(kPanelUpdate, panel_update);
@@ -557,8 +640,8 @@ void menu_install() {
 // fifth row still fits on the screen.
 void wrap_00057330(Cpu* c) {
     static const GuestFn add_item = lookup(0x57330);
-    static const uint32_t exit_label = fixed_label(kExitText), settings_label = fixed_label(kSettingsText);
-    static const uint32_t add_dlc_label = guest_alloc(32);
+    static const uint32_t exit_label = fixed_label(tr(kExitText)), settings_label = fixed_label(tr(kSettingsText));
+    static const uint32_t add_dlc_label = guest_alloc(64);
     const uint32_t row = R32(c->esp + 8), label = R32(c->esp + 12), menu = c->ebx;
     auto add = [&](uint32_t r, uint32_t text) {
         c->esp -= 16;
@@ -573,13 +656,19 @@ void wrap_00057330(Cpu* c) {
                           (row != 0 || label == kDownloadLabel);
     if (settings) {                     // the Options page's four rows become the first four of ours
         const int rows = shown_rows();
+        const uint32_t top = R32(menu + kMenuTop);
+        // What to add to the top for a row to land where a six-row page has it.
+        auto lift = [rows](int r) { return rows < 6 ? 0u : (uint32_t)(r * (kSixRowsApart - 64) - kSixRowsUp); };
         if (row == 0) {
+            if (log_enabled("menu")) hle_log("[menu] settings page: %d rows shown, top %d", rows, (int)top);
             std::memset(g_items, 0, sizeof g_items);
             W32(menu + kOptionsCursor, place_of(g_start_row));
         }
         if ((int)row < rows) {
             W32(c->esp + 12, row_label(g_scroll + (int)row));
+            W32(menu + kMenuTop, top + lift((int)row));
             add_item(c);
+            W32(menu + kMenuTop, top);
             g_items[row] = c->eax;
         } else {                        // our page is shorter: this row is left out
             c->eax = R32(c->esp + 4);   // "the item just added" stays the one before
@@ -587,7 +676,9 @@ void wrap_00057330(Cpu* c) {
         }
         if (row == 3) {
             for (int r = 4; r < rows; r++) {
+                W32(menu + kMenuTop, top + lift(r));
                 add((uint32_t)r, row_label(g_scroll + r));
+                W32(menu + kMenuTop, top);
                 g_items[r] = c->eax;
             }
             g_page = Page::Shown;
@@ -612,7 +703,7 @@ void wrap_00057440(Cpu* c) {
     const uint32_t menu = c->eax, page = R32(c->esp + 4);
     if (page == kOptionsPage && R32(menu + kMenuPage) == kMainMenuPage) {
         const uint32_t item = R32(menu + kMenuItem);
-        if (item && !std::strcmp(gptr(item + kItemLabel), kExitText)) quit();
+        if (item && !std::strcmp(gptr(item + kItemLabel), tr(kExitText))) quit();
     }
     if (g_page == Page::Shown && menu == g_menu) {
         W32(c->esp + 4, kOptionsPage);
@@ -620,6 +711,11 @@ void wrap_00057440(Cpu* c) {
             g_group = -1;
             g_page = Page::None;
             W32(menu + kOptionsCursor, 0);
+        } else if (g_group == kLanguagePage) {      // from the languages back to the list of pages
+            g_start_row = kMainGroupCount;
+            g_group = -1;
+            g_page = Page::Opening;
+            W32(menu + kOptionsCursor, place_of(g_start_row));
         } else if (g_pick >= 0) {       // from a list of choices back to its option
             g_start_row = (uint32_t)g_pick;
             g_pick = -1;
@@ -636,6 +732,7 @@ void wrap_00057440(Cpu* c) {
         }
     }
     if (log_enabled("menu")) hle_log("[menu] page %u (settings page %d)", R32(c->esp + 4), g_page == Page::Opening ? g_group : -2);
+    if (R32(c->esp + 4) == 1) input_script_at_menu();
     open_page(c);
 }
 
@@ -677,6 +774,26 @@ void wrap_000441a0(Cpu* c) {
 #endif
                 return;
             }
+            if (g_group == kLanguagePage && r >= (int)languages().ids.size()) {
+                hle_log("[menu] language: adding the other disc");
+                input_stop_rumble();
+                std::fflush(g_log);
+#ifdef _WIN32
+                gpu::windows_add_disc();
+#elif defined(__ANDROID__)
+                gpu::android_add_disc(kernel_user_root());
+#endif
+                return;
+            }
+            if (g_group == kLanguagePage) {
+                choose_language(r);
+                return;
+            }
+            if (g_group < 0 && r >= kMainGroupCount) {      // the highlight starts on the language in use
+                if (log_enabled("menu")) hle_log("[menu] settings: opening the languages");
+                open(kLanguagePage, -1, (uint32_t)languages().current);
+                return;
+            }
             if (g_group < 0) {
                 if (log_enabled("menu")) hle_log("[menu] settings: opening %s", kGroups[r].title);
                 open(r, -1, 0);
@@ -707,7 +824,7 @@ void wrap_000441a0(Cpu* c) {
         if (kDlcRows) open(kDlcPage, -1, 0);
         return;
     }
-    if (g_page == Page::None && !std::strcmp(gptr(item + kItemLabel), kSettingsText)) {
+    if (g_page == Page::None && !std::strcmp(gptr(item + kItemLabel), tr(kSettingsText))) {
         if (log_enabled("menu")) hle_log("[menu] settings: opening the list of pages");
         open(-1, -1, 0);
     }

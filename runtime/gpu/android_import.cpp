@@ -32,6 +32,14 @@ namespace tje::gpu {
 namespace {
 
 constexpr char kXbeSha1[] = "eb00994059d1b7d357810a1d80c8878e8f14d10b";     // USA release
+// The European release: its default.xbe only asks for a language and starts one of five programs.
+// Usable where the app holds those programs too (multi/all_languages.cpp).
+constexpr char kEuropeSha1[] = "05ec81b370b86447c523555334693ac114d10275";
+#ifdef TJE_ENTRY
+constexpr bool kTakesEurope = true;
+#else
+constexpr bool kTakesEurope = false;
+#endif
 constexpr uint32_t kTitleId = 0x5345000F;
 constexpr uint64_t kSector = 2048;
 // Where the game partition starts: extracted-style images, then full disc dumps.
@@ -99,6 +107,7 @@ struct Piece { std::string rel; uint64_t offset, size; };     // offset: into th
 struct Source {
     std::string path;
     bool iso = false;
+    bool europe = false;                        // the European release: its files go to data_eu
     uint64_t size = 0;
     std::vector<Piece> files;
 };
@@ -223,7 +232,9 @@ void check_iso(const std::string& path, Found& found) {
             s.size += p.size;
             if (same_name(p.rel.c_str(), "default.xbe")) xbe = &p;
         }
-        if (xbe && sha1_range(f, xbe->offset, xbe->size) == kXbeSha1) found.games.push_back(std::move(s));
+        const std::string sum = xbe ? sha1_range(f, xbe->offset, xbe->size) : "";
+        s.europe = kTakesEurope && sum == kEuropeSha1;
+        if (sum == kXbeSha1 || s.europe) found.games.push_back(std::move(s));
         else found.wrong++;
     }
     std::fclose(f);
@@ -233,14 +244,16 @@ void check_folder(const std::string& path, const std::string& xbe_name, Found& f
     const std::string xbe = path + "/" + xbe_name;
     FILE* f = std::fopen(xbe.c_str(), "rb");
     if (!f) return;
-    const bool ok = sha1_range(f, 0, file_size(xbe)) == kXbeSha1;
+    const std::string sum = sha1_range(f, 0, file_size(xbe));
     std::fclose(f);
-    if (!ok) {
+    const bool europe = kTakesEurope && sum == kEuropeSha1;
+    if (sum != kXbeSha1 && !europe) {
         found.wrong++;
         return;
     }
     Source s;
     s.path = path;
+    s.europe = europe;
     folder_files(path, "", s.files, s.size);
     found.games.push_back(std::move(s));
 }
@@ -299,7 +312,7 @@ void scan(const std::string& dir, int depth, const std::vector<std::string>& ski
 
 Found scan_device(const std::string& files) {
     Found found;
-    scan(files, 0, {"data", "DLC", "userdata"}, found);         // the app's own folder: reachable with no permission
+    scan(files, 0, {"data", "data_eu", "DLC", "userdata"}, found);     // the app's own folder: reachable with no permission
     scan("/storage/emulated/0", 0, {"Android"}, found);
     if (DIR* d = opendir("/storage")) {                         // memory cards
         while (dirent* e = readdir(d)) {
@@ -677,7 +690,7 @@ bool browse(Screen& s, const std::string& title, std::string& out) {
     for (;;) {
         Page p;
         p.title = title;
-        p.visible = 7;
+        p.visible = 6;                          // a seventh row would put the "1 of 26" line on top of the hint
         std::vector<std::string> targets;
         if (dir.empty()) {
             p.lines = {"Where is it?"};
@@ -739,8 +752,34 @@ bool browse(Screen& s, const std::string& title, std::string& out) {
 
 }  // namespace
 
+// Starts the app again and ends this run of it. From the game's thread.
+void android_restart() {
+    ANativeActivity* activity = (ANativeActivity*)android_activity();
+    JNIEnv* env = nullptr;
+    if (activity && activity->vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK &&
+        activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK)
+        env = nullptr;
+    if (env) {
+        env->PushLocalFrame(16);
+        jclass ac = env->GetObjectClass(activity->clazz);
+        jobject pm = env->CallObjectMethod(activity->clazz, env->GetMethodID(ac, "getPackageManager", "()Landroid/content/pm/PackageManager;"));
+        jobject pkg = env->CallObjectMethod(activity->clazz, env->GetMethodID(ac, "getPackageName", "()Ljava/lang/String;"));
+        jobject intent = pm ? env->CallObjectMethod(pm, env->GetMethodID(env->GetObjectClass(pm), "getLaunchIntentForPackage",
+                                                                         "(Ljava/lang/String;)Landroid/content/Intent;"), pkg) : nullptr;
+        if (intent && !env->ExceptionCheck()) {
+            env->CallObjectMethod(intent, env->GetMethodID(env->GetObjectClass(intent), "addFlags", "(I)Landroid/content/Intent;"),
+                                  (jint)0x10008000);                // NEW_TASK | CLEAR_TASK
+            env->CallVoidMethod(activity->clazz, env->GetMethodID(ac, "startActivity", "(Landroid/content/Intent;)V"), intent);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    std::fflush(nullptr);
+    std::_Exit(0);
+}
+
 bool android_import_game(const std::string& files) {
     if (file_size(files + "/data/default.xbe")) return true;
+    if (kTakesEurope && file_size(files + "/data_eu/default.xbe") && file_size(files + "/data_eu/TJEIII_RELEASEBRITISH.xbe")) return true;
     ANativeActivity* activity = (ANativeActivity*)android_activity();
     JNIEnv* env = nullptr;
     if (!activity || activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
@@ -751,7 +790,8 @@ bool android_import_game(const std::string& files) {
         if (!asked && !has_access(env, activity)) {
             Page intro;
             intro.title = "Set up the game";
-            intro.lines = {"This app needs your own copy of the game: the USA Xbox disc,",
+            intro.lines = {kTakesEurope ? "This app needs your own copy of the game: the USA or European Xbox disc,"
+                                        : "This app needs your own copy of the game: the USA Xbox disc,",
                            "as an .iso file or an extracted folder, anywhere on this device.",
                            "",
                            "To find it, allow access to files on the next screen,",
@@ -798,7 +838,10 @@ bool android_import_game(const std::string& files) {
         if (found.games.empty()) {
             Page none;
             none.title = "No copy of the game found";
-            if (found.wrong) none.lines = {"A disc image or game folder was found, but it isn't the USA Xbox", "release of ToeJam & Earl III, the only one that works.", ""};
+            if (found.wrong && kTakesEurope)
+                none.lines = {"A disc image or game folder was found, but it isn't the USA or European", "Xbox release of ToeJam & Earl III, the ones that work.", ""};
+            else if (found.wrong)
+                none.lines = {"A disc image or game folder was found, but it isn't the USA Xbox", "release of ToeJam & Earl III, the only one that works.", ""};
             if (!where.empty())
                 none.lines.insert(none.lines.end(), {"Nothing usable is in " + shown_path(where) + ".",
                                                      "Choose the folder that holds your .iso file or extracted game folder."});
@@ -815,18 +858,69 @@ bool android_import_game(const std::string& files) {
             continue;
         }
         Page pick;
-        pick.title = "Step 1 of 2: your game";
-        for (const Source& s : found.games) pick.choices.push_back(shown_path(s.path));
+        pick.title = kTakesEurope ? "Step 1 of 3: your game" : "Step 1 of 2: your game";
+        for (const Source& s : found.games) pick.choices.push_back(shown_path(s.path) + (s.europe ? "  (European, five languages)" : kTakesEurope ? "  (USA)" : ""));
         pick.lines = {pick.choices.size() > 1 ? "These copies of the game were found. Choose the one to use:" : "This copy of the game was found:"};
         pick.hint = pick.choices.size() > 1 ? "Up and Down to choose, a button to continue, or tap one" : "Press a button or tap to continue";
         wait(screen, pick);
-        const Source& source = found.games[(size_t)pick.chosen];
-
+        const Source source = found.games[(size_t)pick.chosen];
         const bool can_browse = has_access(env, activity);
+
+        // The other release, for a player who has both: optional, and only needed for its languages.
+        Source second;
+        bool both = false;
+        while (kTakesEurope) {
+            const Source* other = nullptr;
+            for (const Source& s : found.games)
+                if (s.europe != source.europe && !other) other = &s;
+            if (!other && !can_browse) break;
+            Page more;
+            more.title = "Step 2 of 3: your other disc (optional)";
+            more.lines = {"One disc is all the game needs. The European disc is only needed",
+                          "for its other languages: French, German, Italian, Spanish and UK English.", ""};
+            if (other) {
+                more.lines.push_back(other->europe ? "Your European disc was found:" : "Your USA disc was found:");
+                more.lines.push_back(shown_path(other->path));
+                more.choices = {"Add it too", "Leave it out"};
+            } else {
+                more.lines.push_back(source.europe ? "If your USA disc is on this device too, choose where it is."
+                                                   : "If your European disc is on this device too, choose where it is.");
+                more.choices = {"Continue with one disc", "Choose the other disc's folder"};
+            }
+            more.hint = "Up and Down to choose, a button to continue, or tap one";
+            wait(screen, more);
+            const std::string choice = more.choices[(size_t)more.chosen];
+            if (choice == "Add it too") {
+                second = *other;
+                both = true;
+            }
+            if (choice == "Choose the other disc's folder") {
+                std::string dir;
+                if (!browse(screen, source.europe ? "Choose the folder with your USA disc" : "Choose the folder with your European disc", dir)) continue;
+                Found there;
+                scan(dir, 0, {}, there);
+                bool got = false;
+                for (const Source& s : there.games)
+                    if (s.europe != source.europe && !got) {
+                        found.games.push_back(s);
+                        got = true;
+                    }
+                if (!got) {
+                    Page none;
+                    none.title = "Not found there";
+                    none.lines = {std::string("No ") + (source.europe ? "USA" : "European") + " Xbox release of the game is in " + shown_path(dir) + ".",
+                                  "Choose the folder that holds its .iso file or extracted game folder."};
+                    none.hint = "Press a button or tap to go back";
+                    wait(screen, none);
+                }
+                continue;
+            }
+            break;
+        }
         bool start_over = false;
         for (;;) {
         Page extra;
-        extra.title = "Step 2 of 2: downloadable content";
+        extra.title = kTakesEurope ? "Step 3 of 3: downloadable content" : "Step 2 of 2: downloadable content";
         if (found.packs.empty()) {
             if (can_browse) {
                 extra.lines = {"No downloadable content was found" + std::string(where.empty() ? " on this device." : " in that folder."), "",
@@ -873,7 +967,7 @@ bool android_import_game(const std::string& files) {
         if (start_over) continue;
         uint64_t pack_total = 0;
         for (const auto& [offer, path] : found.packs) pack_total += pack_bytes(path);
-        const uint64_t need = source.size + pack_total;
+        const uint64_t need = source.size + (both ? second.size : 0) + pack_total;
         struct statvfs vfs;
         const uint64_t free_bytes = statvfs(files.c_str(), &vfs) == 0 ? (uint64_t)vfs.f_bavail * vfs.f_frsize : ~0ull;
         if (free_bytes < need + (256ull << 20)) {
@@ -889,7 +983,7 @@ bool android_import_game(const std::string& files) {
         copying.title = "Copying the game";
         char with[64];
         std::snprintf(with, sizeof with, "with %zu downloadable content pack%s", found.packs.size(), found.packs.size() == 1 ? "" : "s");
-        copying.lines = {"From " + shown_path(source.path), found.packs.empty() ? "without downloadable content" : with, "",
+        copying.lines = {"From " + shown_path(source.path) + (both ? " and your other disc" : ""), found.packs.empty() ? "without downloadable content" : with, "",
                          "Keep the app open. This takes a few minutes."};
         copying.progress = 0;
         uint64_t done = 0;
@@ -908,7 +1002,8 @@ bool android_import_game(const std::string& files) {
             std::snprintf(name, sizeof name, "%08X%08X", kTitleId, offer);
             ok = ok && copy_pack(path, files + "/DLC/" + name, copied);
         }
-        ok = ok && copy_game(source, files + "/data", copied);
+        ok = ok && copy_game(source, files + (source.europe ? "/data_eu" : "/data"), copied);
+        if (both) ok = ok && copy_game(second, files + (second.europe ? "/data_eu" : "/data"), copied);
         if (ok) break;
         Page failed;
         failed.title = "The copy didn't finish";
@@ -924,6 +1019,103 @@ bool android_import_game(const std::string& files) {
     screen.release();
     activity->vm->DetachCurrentThread();
     return true;
+}
+
+// From the game's Language page: the disc that is not installed yet is found and copied beside the
+// other one, and the app starts again. The game waits while these screens are up.
+void android_add_disc(const std::string& user_root) {
+    ANativeActivity* activity = (ANativeActivity*)android_activity();
+    if (!activity || !kTakesEurope) return;
+    const std::string files = user_root.substr(0, user_root.find_last_of('/'));
+    const bool want_europe = file_size(files + "/data/default.xbe") != 0;     // the US disc is here: the European one is asked for
+    const char* const title = want_europe ? "Add the European disc" : "Add the USA disc";
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (activity->vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+        if (activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        attached = true;
+    }
+    Screen screen(env);
+    auto leave = [&] {
+        screen.release();
+        if (attached) activity->vm->DetachCurrentThread();
+    };
+    Page result;
+    result.title = title;
+    result.hint = "Press a button or tap to go back to the game";
+    if (!has_access(env, activity)) {
+        Page intro;
+        intro.title = title;
+        intro.lines = {"To find your disc, allow access to files", "on the next screen, then come back here."};
+        intro.hint = "Press a button or tap to continue";
+        wait(screen, intro);
+        ask_access(env, activity);
+        Page waiting;
+        waiting.title = title;
+        waiting.lines = {"Waiting for access to files.", "", "Turn it on for ToeJam & Earl III, then come back here."};
+        waiting.hint = "Press a button or tap to go back to the game";
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        wait(screen, waiting, [&] { return !has_access(env, activity); });
+        if (!has_access(env, activity)) return leave();
+    }
+    std::string dir;
+    if (!browse(screen, want_europe ? "Choose the folder with your European disc" : "Choose the folder with your USA disc", dir)) return leave();
+    Page searching;
+    searching.title = title;
+    searching.lines = {"Looking in " + shown_path(dir) + "..."};
+    draw(screen, searching);
+    Found found;
+    scan(dir, 0, {}, found);
+    const Source* source = nullptr;
+    for (const Source& s : found.games)
+        if (s.europe == want_europe && !source) source = &s;
+    hle_log("[import] add a disc from %s: %zu copies found, %s", dir.c_str(), found.games.size(), source ? "one fits" : "none fits");
+    if (!source) {
+        if (!found.games.empty())
+            result.lines = {want_europe ? "The copy in that folder is the USA release, which is already installed."
+                                        : "The copy in that folder is the European release, which is already installed."};
+        else
+            result.lines = {std::string("No ") + (want_europe ? "European" : "USA") + " Xbox release of the game is in " + shown_path(dir) + ".",
+                            "It can be an .iso file or an extracted folder."};
+        wait(screen, result);
+        return leave();
+    }
+    struct statvfs vfs;
+    const uint64_t free_bytes = statvfs(files.c_str(), &vfs) == 0 ? (uint64_t)vfs.f_bavail * vfs.f_frsize : ~0ull;
+    if (free_bytes < source->size + (256ull << 20)) {
+        result.title = "Not enough free space";
+        result.lines = {"The disc needs " + gigabytes(source->size + (256ull << 20)) + " free on this device's internal storage.",
+                        "It has " + gigabytes(free_bytes) + ". Free some space, then try again."};
+        wait(screen, result);
+        return leave();
+    }
+    Page copying;
+    copying.title = "Copying the disc";
+    copying.lines = {"From " + shown_path(source->path), "", "Keep the app open. This takes a few minutes."};
+    copying.progress = 0;
+    uint64_t done = 0;
+    auto drawn = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    auto copied = [&](uint64_t n) {
+        done += n;
+        auto now = std::chrono::steady_clock::now();
+        if (now - drawn < std::chrono::milliseconds(250)) return;
+        drawn = now;
+        copying.progress = source->size ? (float)((double)done / (double)source->size) : 1.0f;
+        draw(screen, copying);
+    };
+    draw(screen, copying);
+    if (!copy_game(*source, files + (want_europe ? "/data_eu" : "/data"), copied)) {
+        result.lines = {"A file couldn't be read or written. Check that the device has free space",
+                        "and that your copy of the game is complete, then try again."};
+        wait(screen, result);
+        return leave();
+    }
+    result.lines = {want_europe ? "The European disc is added. Its five languages are" : "The USA disc is added. Its English is",
+                    "under Options > Settings > Language.", "", "The game starts again now."};
+    result.hint = "Press a button or tap to continue";
+    wait(screen, result);
+    hle_log("[import] restarting with the added disc");
+    android_restart();
 }
 
 // From the game's "Add DLC Content" page. The game waits while these screens are up.
@@ -1018,20 +1210,7 @@ void android_add_dlc(const std::string& dlc_root) {
     wait(screen, result);
     if (result.chosen != 0) return leave();
     hle_log("[import] restarting for the new content");
-    env->PushLocalFrame(16);
-    jclass ac = env->GetObjectClass(activity->clazz);
-    jobject pm = env->CallObjectMethod(activity->clazz, env->GetMethodID(ac, "getPackageManager", "()Landroid/content/pm/PackageManager;"));
-    jobject pkg = env->CallObjectMethod(activity->clazz, env->GetMethodID(ac, "getPackageName", "()Ljava/lang/String;"));
-    jobject intent = pm ? env->CallObjectMethod(pm, env->GetMethodID(env->GetObjectClass(pm), "getLaunchIntentForPackage",
-                                                                     "(Ljava/lang/String;)Landroid/content/Intent;"), pkg) : nullptr;
-    if (intent && !env->ExceptionCheck()) {
-        env->CallObjectMethod(intent, env->GetMethodID(env->GetObjectClass(intent), "addFlags", "(I)Landroid/content/Intent;"),
-                              (jint)0x10008000);                // NEW_TASK | CLEAR_TASK
-        env->CallVoidMethod(activity->clazz, env->GetMethodID(ac, "startActivity", "(Landroid/content/Intent;)V"), intent);
-    }
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    std::fflush(nullptr);
-    std::_Exit(0);
+    android_restart();
 }
 
 }  // namespace tje::gpu

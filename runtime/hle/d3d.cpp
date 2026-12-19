@@ -12,6 +12,7 @@
 // XDK layouts: D3DResource { Common, Data, Lock }; D3DPixelContainer adds
 // { Format, Size }; D3DSurface adds Parent. Data holds a physical offset
 // (guest address - 0x80000000) once registered.
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -936,15 +937,27 @@ void wrap_000f2410(Cpu* c) {
     set_camera(c);
     const float wide = gpu::wide_factor();
     const uint32_t cam = kActiveCamera;
+    if (log_enabled("camera")) {             // each kind of camera the game draws with, once
+        static std::set<std::array<uint32_t, 6>> seen;
+        const std::array<uint32_t, 6> k = {R32(cam + 0x38), R32(cam + 0x3c), R32(cam + 0x88), R32(cam + 0x8c), R32(cam + 0xb0), R32(cam + 0x00)};
+        if (seen.size() < 200 && seen.insert(k).second)
+            hle_log("[camera] %s, %g x %g, pixel shape %g, x scale %g, y scale %g, widescreen %g, frame %u",
+                    k[1] == 0 ? "perspective" : "flat", f32(k[2]), f32(k[3]), f32(k[4]), f32(k[5]), f32(R32(cam + 0x14)), wide, g_frames);
+    }
     if (R32(cam + 0x3c) != 0 || f32(R32(cam + 0x38)) != -1.0f) return;           // not a perspective camera
     const float w = f32(R32(cam + 0x88)), h = f32(R32(cam + 0x8c)), shape = f32(R32(cam + 0xb0));
-    // The whole screen, or one player's half of a split one.
-    if (w != 640.0f || (h != 480.0f && h != 240.0f) || shape <= 0.0f) return;
+    // The whole screen, one player's half of a split one, or a shape between the two while the
+    // split slides open or shut: the game gives these cameras a size in its own units (2 x 1.5
+    // down to 2 x 0.75), not in pixels. A square camera is a shadow's and stays as it is.
+    if (!(w > 0.0f) || !(h > 0.0f) || shape <= 0.0f) return;
+    const float ratio = w / h;
+    if (ratio < 4.0f / 3 - 0.01f || ratio > 8.0f / 3 + 0.02f) return;
     const float ys = f32(R32(cam + 0x14));
     const float xs = ys / ((w / h) * shape) / wide;
     if (!(xs > 0.0f)) return;
     const float t = 1.0f / xs, r = 1.0f / std::sqrt(t * t + 1.0f);
     auto put = [](uint32_t a, float v) { uint32_t u; std::memcpy(&u, &v, 4); W32(a, u); };
+    if (log_enabled("camera")) { static int n = 0, m = 0; const bool sliding = ratio > 1.4f && ratio < 2.6f; if (sliding ? m++ < 3 : n++ < 5) hle_log("[camera] widened: %g x %g, x scale %g to %g, frame %u", w, h, f32(R32(cam)), xs, g_frames); }
     put(cam + 0x00, xs);
     put(cam + 0xc8, r * t);
     put(cam + 0xcc, -r);
