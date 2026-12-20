@@ -1,7 +1,7 @@
 """Assemble a release: the public source folder, the Windows zip and the Android app.
 
 Usage: python make_release.py --out <dir> --vulkan <Vulkan SDK dir> --android-sdk <dir> --shaderc <dir>
-                              --lifted <build/recomp_all> [--european <folder>] [--version v2.1.0] [--no-zip]
+                              --lifted <build/recomp_all> [--european <folder>] [--version v2.1.1] [--no-zip]
 
 The Windows program and the Android app hold the game's program in translated
 form, and none of the game's files: each asks for the player's own copy on
@@ -20,6 +20,7 @@ import getpass
 import glob
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -123,6 +124,21 @@ def title_icon(path):
             f.write(png)
 
 
+def wraps_in(runtime):
+    """The wrap_XXXXXXXX hooks a runtime folder defines."""
+    found = set()
+    for folder, _dirs, files in os.walk(runtime):
+        for fn in files:
+            if fn.endswith(".cpp"):
+                found |= set(re.findall(r"void wrap_([0-9a-f]{8})\(Cpu\* c\)", open(os.path.join(folder, fn), encoding="utf-8", errors="replace").read()))
+    return found
+
+
+def wraps_declared(lifted_h):
+    """The wrap_ hooks a translation was made for."""
+    return set(re.findall(r"void wrap_([0-9a-f]{8})\(Cpu\* c\);", open(lifted_h, encoding="utf-8", errors="replace").read()))
+
+
 def european_ports():
     """The runtime written out for each European program (build/pal_<language>/src), from today's
     source. A program is translated again only if its translation is missing."""
@@ -136,6 +152,13 @@ def european_ports():
         if os.path.exists(os.path.join(out, "recomp", "lifted.h")):
             args.append("--no-lift")
         r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        if not r.returncode and "--no-lift" in args and \
+                wraps_in(os.path.join(out, "src", "runtime")) != wraps_declared(os.path.join(out, "recomp", "lifted.h")):
+            # The runtime's wrap_ hooks changed since this program was translated: calls inside the
+            # translated code reach a hook only if it was known then, so translate it again.
+            print(f"{name}: hooks changed, translating again")
+            args.remove("--no-lift")
+            r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         with open(os.path.join(out, "port.log"), "w", encoding="utf-8") as f:
             f.write(r.stdout)
         if r.returncode:
@@ -379,7 +402,7 @@ def main():
     a.add_argument("--vulkan", required=True)
     a.add_argument("--android-sdk", required=True)
     a.add_argument("--shaderc", required=True, help="folder of shaderc .a files built for arm64-v8a")
-    a.add_argument("--version", default="v2.1.0")
+    a.add_argument("--version", default="v2.1.1")
     a.add_argument("--european", default=EUROPEAN_DATA, help="the European disc, extracted to a folder")
     a.add_argument("--no-zip", action="store_true")
     a.add_argument("--lifted", "--android-lifted", required=True, help="folder of the game's translated C++ (build/recomp_all)")
@@ -398,6 +421,9 @@ def main():
         shutil.rmtree(out)
     repo, pkg = os.path.join(out, "repo"), os.path.join(out, "package")
     public_repo(repo)
+    if wraps_in(os.path.join(REPO, "runtime")) != wraps_declared(os.path.join(args.lifted, "lifted.h")):
+        sys.exit("RELEASE STOPPED: the runtime's wrap_ hooks changed since the USA program was translated, so some "
+                 "would never run. Translate it again: tools/recomp/build_game.py <default.xbe>")
     package(pkg, args.lifted, args.vulkan, args.android_sdk, args.version)
     problems = audit([repo, pkg], os.path.join(pkg, "TJE3.exe"))
     if problems:

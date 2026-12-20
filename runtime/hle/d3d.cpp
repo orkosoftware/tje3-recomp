@@ -1175,4 +1175,42 @@ void hle_0016ee20(Cpu* c) { D3DLOG(c, "D3DDevice_SetPixelShaderConstant");
     RET(c, 0, 3);
 }
 
+// The game tests what to draw (0x36750, 0x395a0: a sphere against the camera's planes) with its
+// own camera objects, not the active copy, so their side planes are widened here as well:
+// otherwise things at the new edges of a widescreen view come and go as the camera turns.
+static void widen_side_planes(uint32_t cam) {
+    if (gpu::wide_factor() == 1.0f) return;
+    if (R32(cam + 0x3c) != 0 || f32(R32(cam + 0x38)) != -1.0f) return;           // not a perspective camera
+    const float w = f32(R32(cam + 0x88)), h = f32(R32(cam + 0x8c)), shape = f32(R32(cam + 0xb0));
+    if (!(w > 0.0f) || !(h > 0.0f) || shape <= 0.0f) return;
+    const float ratio = w / h;
+    if (ratio < 4.0f / 3 - 0.01f || ratio > 8.0f / 3 + 0.02f) return;
+    const float xs = f32(R32(cam + 0x14)) / (ratio * shape) / gpu::wide_factor();
+    if (!(xs > 0.0f)) return;
+    const float t = 1.0f / xs, r = 1.0f / std::sqrt(t * t + 1.0f);
+    auto put = [](uint32_t a, float v) { uint32_t u; std::memcpy(&u, &v, 4); W32(a, u); };
+    if (log_enabled("camera")) { static int n = 0; if (n++ < 4) hle_log("[camera] culling planes widened: camera %08x, side plane %g to %g", cam, f32(R32(cam + 0xc8)), r * t); }
+    put(cam + 0xc8, r * t);
+    put(cam + 0xcc, -r);
+}
+// TJE_LOG=cull: how many of these tests the wider planes change, by running each one both ways.
+static void cull_test(Cpu* c, GuestFn f) {
+    const uint32_t cam = c->ecx;
+    if (!log_enabled("cull")) { widen_side_planes(cam); f(c); return; }
+    static unsigned tests = 0, changed = 0, last = 0;
+    const uint32_t p0 = R32(cam + 0xc8), p1 = R32(cam + 0xcc);
+    const Cpu before = *c;
+    f(c);
+    const uint32_t narrow = c->eax;
+    *c = before;
+    widen_side_planes(cam);
+    const bool widened = R32(cam + 0xc8) != p0;
+    f(c);
+    if (widened) { tests++; changed += narrow != c->eax; W32(cam + 0xc8, p0); W32(cam + 0xcc, p1); }
+    if (g_frames >= last + 600) { last = g_frames; hle_log("[cull] frame %u: %u tests against a widened camera, %u with a different answer", g_frames, tests, changed); tests = changed = 0; }
+}
+void wrap_00036750(Cpu* c) { static const GuestFn f = lookup(0x36750); cull_test(c, f); }
+void wrap_000395a0(Cpu* c) { static const GuestFn f = lookup(0x395a0); cull_test(c, f); }
+
 }  // namespace tje
+
