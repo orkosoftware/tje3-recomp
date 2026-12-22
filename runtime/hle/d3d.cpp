@@ -66,6 +66,7 @@ gpu::VertexAttr g_vaf[16];
 gpu::Stream g_streams[16];
 float g_vertex_data[16][4];               // current value of attributes without a stream
 uint32_t g_textures[4] = {};
+uint32_t g_reflection = 0;                // texture data the water's reflection was last drawn into
 uint32_t g_pixel_shader = 0;              // handle from CreatePixelShader (0 = fixed function)
 uint32_t g_texture_factor = 0, g_fog_color = 0, g_shadow_func = 0x203;
 uint32_t g_ps_constants[8];               // SetPixelShaderConstant values (D3DCOLOR), per register
@@ -326,6 +327,19 @@ void build_draw(gpu::Draw& d, uint32_t prim, uint32_t count) {
         d.samp[i].min = (uint8_t)t[4];
         d.samp[i].mip = (uint8_t)t[5];
         d.samp[i].border = t[29];
+    }
+    // A water surface looks up its reflection (stage 2) with a matrix the game builds from the
+    // main camera's 4:3 entry, but the reflection was drawn with the widened view: across, the
+    // lookup has to shrink towards the middle by the widescreen factor, or it runs off the
+    // sides of the reflection. The matrix is constants c-64..c-61 (u from the first row, the
+    // divisor from the last).
+    if (g_reflection && d.tex[2].addr == g_reflection && gpu::wide_factor() != 1.0f) {
+        static float widened[192][4];
+        std::memcpy(widened, g_vconst, sizeof widened);
+        const float k = 1.0f / gpu::wide_factor(), o = 0.5f - 0.5f * k;
+        for (int j = 0; j < 4; j++) widened[32][j] = g_vconst[32][j] * k + g_vconst[35][j] * o;
+        d.constants = &widened[0][0];
+        if (log_enabled("camera")) { static int n = 0; if (n++ < 1) hle_log("[camera] water reflection: lookup x %g, texture %08x", k, g_reflection); }
     }
     gpu::RasterState& rs = d.rs;
     rs.blend_enable = method(0x304);
@@ -925,6 +939,35 @@ void hle_0016c300(Cpu* c) { D3DLOG(c, "D3DDevice_SetVertexData2f");
 
 // ---------------------------------------------------------------- state
 
+// The game keeps its cameras in a table of six (0x2b8 bytes each). Two of them matter to
+// widescreen beyond the active copy widened below:
+//  - the shadow camera (square, looking from far away along the light) covers a fixed square
+//    of ground sized for a 4:3 view, and the ground reads its shadow from that camera's own
+//    entry. Its scale shrinks by the widescreen factor, so the square reaches the new edges
+//    of the picture and shadows don't stop at a line. Computed from the camera's focal value
+//    each time, so nothing compounds.
+//  - the reflection's camera: its picture is the one a water surface looks up (see
+//    widen_reflection_lookup), so the texture it draws into is remembered.
+// The view cameras' own entries stay 4:3: the game places 2D things over the world with them
+// (the map's markers), in the 640-wide space that widescreen keeps centred.
+constexpr uint32_t kCameraTable = 0x374b30, kCameraTableEnd = 0x3758c8, kReflectionCamera = 0x374de8;
+
+static void widen_shadow_camera(uint32_t o) {
+    const float wide = gpu::wide_factor();
+    if (wide == 1.0f || o < kCameraTable || o > kCameraTableEnd || (o - kCameraTable) % 0x2b8) return;
+    if (R32(o + 0x3c) != 0 || f32(R32(o + 0x38)) != -1.0f) return;               // not a perspective camera
+    if (f32(R32(o + 0x88)) != 2.0f || f32(R32(o + 0x8c)) != 2.0f) return;        // not square
+    const float focal = f32(R32(o + 0xb8));
+    if (!(focal > 100.0f)) return;
+    const float k = focal / wide, t = 1.0f / k, r = 1.0f / std::sqrt(t * t + 1.0f);
+    auto put = [](uint32_t a, float v) { uint32_t u; std::memcpy(&u, &v, 4); W32(a, u); };
+    if (log_enabled("camera")) { static int n = 0; if (n++ < 2) hle_log("[camera] shadow area: camera %08x, scale %g to %g", o, f32(R32(o)), k); }
+    put(o + 0x00, k);
+    put(o + 0x14, k);
+    put(o + 0xc8, r * t); put(o + 0xcc, -r);
+    put(o + 0xd0, r * t); put(o + 0xd4, -r);
+}
+
 // The game's active camera (a copy made by 0xf2410 before it draws with one):
 // +0x00 projection, +0x40 view, +0x88 width and height, +0xb0 pixel shape,
 // +0xc8 the side clipping plane used for culling.
@@ -934,6 +977,8 @@ void hle_0016c300(Cpu* c) { D3DLOG(c, "D3DDevice_SetVertexData2f");
 // widened twice.
 void wrap_000f2410(Cpu* c) {
     static const GuestFn set_camera = lookup(0xf2410);
+    widen_shadow_camera(c->esi);              // the camera being made active
+    if (c->esi == kReflectionCamera && g_render_target != g_backbuffer) g_reflection = data_ptr(g_render_target);
     set_camera(c);
     const float wide = gpu::wide_factor();
     const uint32_t cam = kActiveCamera;

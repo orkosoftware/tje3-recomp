@@ -106,6 +106,9 @@ int g_slot[4] = {-1, -1, -1, -1};
 // Once a second: drop controllers that have gone and look for new ones
 // (XInputGetState is slow on empty slots, so not on every poll).
 void scan_pads() {
+    // TJE_NO_CONTROLLERS=1: a scripted test run takes no input from the PC's real controllers.
+    static const bool none = std::getenv("TJE_NO_CONTROLLERS") != nullptr;
+    if (none) return;
     static auto next_scan = std::chrono::steady_clock::now();
     auto now = std::chrono::steady_clock::now();
     if (now < next_scan) return;

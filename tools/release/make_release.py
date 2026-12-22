@@ -1,7 +1,7 @@
 """Assemble a release: the public source folder, the Windows zip and the Android app.
 
 Usage: python make_release.py --out <dir> --vulkan <Vulkan SDK dir> --android-sdk <dir> --shaderc <dir>
-                              --lifted <build/recomp_all> [--european <folder>] [--version v2.1.1] [--no-zip]
+                              --lifted <build/recomp_all> [--european <folder>] [--version v2.1.2] [--no-zip]
 
 The Windows program and the Android app hold the game's program in translated
 form, and none of the game's files: each asks for the player's own copy on
@@ -402,7 +402,7 @@ def main():
     a.add_argument("--vulkan", required=True)
     a.add_argument("--android-sdk", required=True)
     a.add_argument("--shaderc", required=True, help="folder of shaderc .a files built for arm64-v8a")
-    a.add_argument("--version", default="v2.1.1")
+    a.add_argument("--version", default="v2.1.2")
     a.add_argument("--european", default=EUROPEAN_DATA, help="the European disc, extracted to a folder")
     a.add_argument("--no-zip", action="store_true")
     a.add_argument("--lifted", "--android-lifted", required=True, help="folder of the game's translated C++ (build/recomp_all)")
